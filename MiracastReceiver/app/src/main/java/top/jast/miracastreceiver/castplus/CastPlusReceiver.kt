@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.huawei.castpluskit.*
@@ -58,7 +60,7 @@ class CastPlusReceiver(private val context: Context, private val takePlayback: (
             profile.videoWidth, profile.videoHeight).apply {
             videoFps = 30
             videoBitrate = profile.bitrate
-            setIsSupportRemoteCtrl(false)
+            setIsSupportRemoteCtrl(true)
         }
         if (call { client?.setCapability(capability) } != true) {
             Timber.w("Cast+ display capability update rejected")
@@ -198,6 +200,7 @@ class CastPlusReceiver(private val context: Context, private val takePlayback: (
         if (device?.deviceId == remote.deviceId && gate.token != null) return
         if (closing || device != null) { call { client?.disconnectDevice(remote) }; return }
         device = remote; pendingDevice = null
+        Timber.i("Cast+ connected: supportRemoteCtrl=%s", call { client?.getIsSupportRemoteCtrl() })
         val token = UUID.randomUUID().toString()
         gate.begin(token)
         mutableState.value = State(Status.CONNECTING, token, remote.deviceName.orEmpty(),
@@ -227,6 +230,28 @@ class CastPlusReceiver(private val context: Context, private val takePlayback: (
         if (!visible) call { device?.let { client?.pause(it) } }
         else playIfReady()
     }
+
+    /** Reverse control: forward a touch/motion event to the Cast+ source. */
+    fun sendMotionEvent(event: MotionEvent): Boolean {
+        val c = client ?: return false
+        val ok = call { c.sendMotionEvent(event) } == true
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            Timber.i("Cast+ sendMotionEvent down x=%.0f y=%.0f -> %s (remoteCtrl=%s)",
+                event.x, event.y, ok, call { c.getIsSupportRemoteCtrl() })
+        }
+        return ok
+    }
+
+    /** Reverse control: forward a key event to the Cast+ source. */
+    fun sendKeyEvent(event: KeyEvent): Boolean {
+        val c = client ?: return false
+        val ok = call { c.sendKeyEvent(event) } == true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            Timber.i("Cast+ sendKeyEvent %d -> %s", event.keyCode, ok)
+        }
+        return ok
+    }
+
     private fun playIfReady() {
         val target = surface?.takeIf { it.isValid } ?: return
         val remote = device ?: return
