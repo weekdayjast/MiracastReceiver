@@ -459,5 +459,7 @@ Thanks to the following contributors for their code, improvements, and device te
 | [@Googler0825](https://github.com/Googler0825) |
 | [@aby1987](https://github.com/aby1987) |
 | [@dcstf](https://github.com/dcstf) |
+| [@ShaoxiongXu](https://github.com/ShaoxiongXu) |
+| [@jiangyanfeng](https://github.com/jiangyanfeng) |
 
 [查看完整贡献者名单 / View all contributors](https://github.com/weekdayjast/MiracastReceiver/graphs/contributors)
