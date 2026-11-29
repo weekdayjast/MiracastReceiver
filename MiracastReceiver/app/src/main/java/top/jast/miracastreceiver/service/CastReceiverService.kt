@@ -31,8 +31,6 @@ import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
 import top.jast.miracastreceiver.miracast.WfdRootHelper
-import top.jast.miracastreceiver.BuildConfig
-import top.jast.miracastreceiver.miracast.SystemExecClient
 import top.jast.miracastreceiver.miracast.WfdServer
 import top.jast.miracastreceiver.miracast.WifiDirectManager
 import top.jast.miracastreceiver.util.AppLanguage
@@ -41,6 +39,7 @@ import android.content.SharedPreferences
 import top.jast.miracastreceiver.utils.NetworkUtils
 import timber.log.Timber
 import java.util.UUID
+import top.jast.miracastreceiver.service.PlaybackSessionManager.Source
 
 /**
  * 投屏接收后台服务
@@ -78,6 +77,7 @@ class CastReceiverService : Service() {
     private var servicesStarted = false
     private lateinit var deviceUuid: String
     private var airPlayPlayerStarted = false
+    private var airPlaySession: PlaybackSessionManager.Session? = null
 
     /** initReceivers() 是否已经跑过：没跑过时那些 lateinit 字段不能碰。 */
     private var initialized = false
@@ -114,12 +114,9 @@ class CastReceiverService : Service() {
             when (intent?.action) {
                 CastPlayerBridge.ACTION_STATE -> castPlayerBridge.onState(intent)
                 "top.jast.miracastreceiver.DISCONNECT_SENDER" -> {
-                    if (intent.getBooleanExtra("miracast", false)) {
-                        wfdServer.disconnectSender()
-                        wifiDirectManager.disconnectSender()
-                    } else {
-                        airPlayReceiver.disconnectSender()
-                    }
+                    val owner = intent.getLongExtra(PlaybackSessions.EXTRA_SESSION, -1L)
+                    if (owner == -1L || !PlaybackSessions.isCurrent(owner)) return
+                    PlaybackSessions.end(owner)
                 }
                 ACTION_UPDATE_POSITION -> {
                     val position = intent.getLongExtra("position", 0L)
@@ -187,12 +184,26 @@ class CastReceiverService : Service() {
             mirrorWidth = mirrorResolution.first,
             mirrorHeight = mirrorResolution.second,
             audioEnabled = true,
+            onPlaybackRequested = {
+                PlaybackSessions.onMain {
+                    if (PlaybackSessions.current(Source.AIRPLAY) == null) {
+                        airPlaySession = PlaybackSessions.begin(this, Source.AIRPLAY) {
+                            airPlaySession = null
+                            airPlayPlayerStarted = false
+                            airPlayReceiver.disconnectSender()
+                        }
+                    }
+                    airPlaySession?.id ?: -1L
+                }
+            },
             videoSurfaceProvider = { top.jast.miracastreceiver.ui.PlayerActivity.airPlaySurface },
             onStateChanged = { state ->
                 Timber.i("AirPlay state: $state")
-                if (state == top.jast.miracastreceiver.airplay.AirPlayState.CONNECTED && !airPlayPlayerStarted) {
+                if (state == top.jast.miracastreceiver.airplay.AirPlayState.CONNECTED && !airPlayPlayerStarted &&
+                    airPlaySession?.id?.let { PlaybackSessions.isCurrent(it) } == true) {
                     airPlayPlayerStarted = true
                     val intent = Intent(this, top.jast.miracastreceiver.ui.PlayerActivity::class.java).apply {
+                        putExtra(PlaybackSessions.EXTRA_SESSION, airPlaySession?.id ?: -1L)
                         putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_MEDIA_TITLE, getString(R.string.title_iphone_mirror))
                         putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_IS_AIRPLAY_MIRROR, true)
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -200,14 +211,11 @@ class CastReceiverService : Service() {
                     startActivity(intent)
                 }
             },
-            onSessionEnded = {
-                if (airPlayPlayerStarted) {
+            onSessionEnded = { ended ->
+                PlaybackSessions.end(ended, disconnect = false)
+                if (airPlaySession?.id == ended) {
+                    airPlaySession = null
                     airPlayPlayerStarted = false
-                    Timber.i("AirPlay session ended, closing player")
-                    sendBroadcast(Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
-                        setPackage(packageName)
-                        putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SOURCE_TYPE, "AIRPLAY")
-                    })
                 }
             },
             onSenderNameChanged = { sender -> Timber.i("AirPlay sender: $sender") }
@@ -220,13 +228,7 @@ class CastReceiverService : Service() {
         initDlnaServices()
         castPlayerBridge = CastPlayerBridge(this)
         googleCastReceiver = GoogleCastReceiver(this, deviceName, deviceUuid, castPlayerBridge.session)
-        castPlusReceiver = top.jast.miracastreceiver.castplus.CastPlusReceiver(this) {
-            sendBroadcast(Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_REPLACED).setPackage(packageName))
-            airPlayPlayerStarted = false
-            runCatching { airPlayReceiver.disconnectSender() }
-            runCatching { wfdServer.disconnectSender() }
-            dlnaRenderer.setStopped()
-        }
+        castPlusReceiver = top.jast.miracastreceiver.castplus.CastPlusReceiver(this)
         val playerStateFilter = IntentFilter().apply {
             addAction(CastPlayerBridge.ACTION_STATE)
             addAction("top.jast.miracastreceiver.DISCONNECT_SENDER")
@@ -264,7 +266,8 @@ class CastReceiverService : Service() {
     }
 
     private fun initWfdServer() {
-        wfdServer = WfdServer(this, 7236, uibcEnabled = BuildConfig.UIBC_ENABLED).apply {
+        wfdServer = WfdServer(this, 7236).apply {
+            onSenderDisconnected = { wifiDirectManager.disconnectSender() }
             onConnectionRequested = { clientName, clientAddress ->
                 Timber.i("Miracast connection requested: $clientName from $clientAddress")
             }
@@ -275,13 +278,7 @@ class CastReceiverService : Service() {
                 Timber.i("Miracast stream started on RTP port: $rtpPort")
             }
             onStreamStopped = {
-                Timber.i("Miracast stream stopped, closing player")
-                // Windows 断开（RTSP 连接关闭或 TEARDOWN）后必须主动关掉播放页，
-                // 否则手机会一直停在最后一帧画面上
-                sendBroadcast(Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
-                    setPackage(packageName)
-                    putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SOURCE_TYPE, "MIRACAST")
-                })
+                Timber.i("Miracast stream stopped; session owner will release the player")
             }
         }
 
@@ -340,7 +337,18 @@ class CastReceiverService : Service() {
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_MEDIA_TITLE, extractTitle(metadata))
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
-            startActivity(intent)
+            // SOAP invokes this callback under the renderer lock. Queue arbitration
+            // rather than blocking that lock while the main thread stops the old owner.
+            val mediaSession = dlnaRenderer.getMediaSessionId()
+            mainHandler.post {
+                if (stopping || mediaSession != dlnaRenderer.getMediaSessionId()) return@post
+                val session = PlaybackSessions.begin(this, Source.DLNA) {
+                    dlnaRenderer.onPlayerStopped(mediaSession, releaseMedia = true)
+                    upnpHttpServer.notifyAvTransportChanged()
+                } ?: return@post
+                intent.putExtra(PlaybackSessions.EXTRA_SESSION, session.id)
+                startActivity(intent)
+            }
         }
 
         dlnaRenderer.onPlay = {
@@ -349,7 +357,7 @@ class CastReceiverService : Service() {
             val intent = Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_PLAY).apply {
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onPause = {
@@ -358,7 +366,7 @@ class CastReceiverService : Service() {
             val intent = Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_PAUSE).apply {
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onStop = {
@@ -367,7 +375,7 @@ class CastReceiverService : Service() {
             val intent = Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onSeek = { position ->
@@ -377,7 +385,7 @@ class CastReceiverService : Service() {
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SEEK_POSITION, position)
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onVolumeChanged = { volume ->
@@ -387,7 +395,7 @@ class CastReceiverService : Service() {
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_VOLUME, volume)
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onSpeedChanged = { speed ->
@@ -397,7 +405,7 @@ class CastReceiverService : Service() {
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SPEED, speed)
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         dlnaRenderer.onQualityUriChanged = { uri ->
@@ -407,7 +415,7 @@ class CastReceiverService : Service() {
                 putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_QUALITY_URI, uri)
                 setPackage(packageName)
             }
-            sendBroadcast(intent)
+            sendDlnaCommand(intent)
         }
 
         // 创建 UPnP HTTP 服务器
@@ -431,6 +439,17 @@ class CastReceiverService : Service() {
         )
     }
 
+    private fun sendDlnaCommand(intent: Intent) {
+        val mediaSession = dlnaRenderer.getMediaSessionId()
+        mainHandler.post {
+            val owner = PlaybackSessions.current(Source.DLNA) ?: return@post
+            if (mediaSession != dlnaRenderer.getMediaSessionId()) return@post
+            intent.putExtra(PlaybackSessions.EXTRA_SESSION, owner.id)
+            intent.putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SOURCE_TYPE, "DLNA")
+            sendBroadcast(intent)
+        }
+    }
+
     private fun extractTitle(metadata: String): String {
         // 简单解析 DIDL-Lite metadata 中的 title
         val titlePattern = Regex("<dc:title>(.*?)</dc:title>", RegexOption.IGNORE_CASE)
@@ -440,6 +459,7 @@ class CastReceiverService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_CAST) {
+            PlaybackSessions.stop()
             // Stop the service as well as the player: audio can outlive its Surface/Activity.
             airPlayPlayerStarted = false
             sendBroadcast(Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
@@ -452,7 +472,6 @@ class CastReceiverService : Service() {
         Timber.i("CastReceiverService started (fromBoot=$fromBoot)")
 
         startForegroundCompat(fromBoot)
-        if (fromBoot) scheduleAdbAutoEnable()
         startWhenNetworkReady()
 
         return START_STICKY
@@ -473,29 +492,6 @@ class CastReceiverService : Service() {
         }
         // ServiceCompat：type 参数在 API 29 以下会被忽略，老电视上不会崩。
         ServiceCompat.startForeground(this, NOTIFICATION_ID, createNotification(), type)
-    }
-
-    /**
-     * JMGO 固件开机不会自动拉起 adbd；SystemUI Tuner 实际写 adb_enabled 触发
-     * AdbDebuggingManager 重启 adbd。由 uid 1000 助手执行 0→1，命令运行在
-     * systemapi 进程里，不会因为 adbd 被杀而中断。
-     */
-    private fun scheduleAdbAutoEnable() {
-        if (!SystemExecClient.isInstalled(this)) return
-        Timber.i("Scheduling ADB auto-enable after boot")
-        mainHandler.postDelayed({
-            Thread {
-                runCatching {
-                    SystemExecClient.exec(
-                        this,
-                        "settings put global adb_wifi_enabled 1; " +
-                            "settings put global adb_enabled 0; sleep 1; " +
-                            "settings put global adb_enabled 1",
-                        timeoutMs = 30_000
-                    )
-                }.onFailure { Timber.w(it, "ADB auto-enable failed") }
-            }.start()
-        }, 30_000L)
     }
 
     /**
@@ -569,11 +565,6 @@ class CastReceiverService : Service() {
         updateCastPlus()
 
         Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
-        if (BuildConfig.DEBUG) {
-            runCatching {
-                Timber.i("EDID check: %s", top.jast.miracastreceiver.miracast.WfdDisplayEdid.toM3Value(this))
-            }.onFailure { Timber.w(it, "EDID check failed") }
-        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -596,8 +587,8 @@ class CastReceiverService : Service() {
         }.getOrDefault(false)
         if (systemEnabled) {
             ReceiverStatus.miracast = ReceiverStatus.Miracast.SYSTEM_MANAGED
-            // The switch only proves the setting exists; some vendor ROMs never advertise
-            // a WFD sink. If this ROM exposes a system-uid executor, inject the IE anyway.
+            // The switch alone does not prove that this ROM advertises a WFD sink.
+            // If it ships a system-uid executor, inject the IE through the framework.
             if (rootAdvertisingPending) return
             rootAdvertisingPending = true
             rootAdvertisingAttempted = true
@@ -633,9 +624,15 @@ class CastReceiverService : Service() {
                     rootAdvertisingActive = result == WfdRootHelper.AdvertiseResult.COMMAND_SENT
                     syncRootDeviceName()
                     ReceiverStatus.miracast = p2pFailure ?: when {
-                        wifiDirectManager.isWfdConfigured -> ReceiverStatus.Miracast.ADVERTISING
-                        result == WfdRootHelper.AdvertiseResult.COMMAND_SENT -> ReceiverStatus.Miracast.ADVERTISING
-                        result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE -> ReceiverStatus.Miracast.ROOT_REQUIRED
+                        // This attempt's result wins; a stale app-side flag cannot
+                        // report ADVERTISING after a failed framework attempt.
+                        result == WfdRootHelper.AdvertiseResult.COMMAND_SENT ->
+                            ReceiverStatus.Miracast.ADVERTISING
+                        result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE &&
+                            wifiDirectManager.isWfdConfigured ->
+                            ReceiverStatus.Miracast.ADVERTISING
+                        result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE ->
+                            ReceiverStatus.Miracast.ROOT_REQUIRED
                         else -> ReceiverStatus.Miracast.SETUP_FAILED
                     }
                     Timber.i("Miracast startup: %s (%s)", ReceiverStatus.miracast, result)
@@ -667,6 +664,7 @@ class CastReceiverService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        PlaybackSessions.stop()
         AppSettings.unobserve(this, nameListener)
         ReceiverStatus.service = ReceiverStatus.Service.STOPPED
         super.onDestroy()

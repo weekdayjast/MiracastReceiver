@@ -24,50 +24,91 @@ object WfdSystemMain {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        val port = args.firstOrNull()?.toIntOrNull() ?: 7236
         if (args.firstOrNull() == "list") {
             listApi()
             System.exit(0)
+            return
         }
+        val port = args.getOrNull(0)?.toIntOrNull() ?: 7236
+        val token = args.getOrNull(1).orEmpty()
+        val disable = args.getOrNull(2) == "disable"
+        // One property per run, so a stale value from an earlier run can never be
+        // mistaken for this run's result.
+        val resultProp = if (token.isNotEmpty()) "$RESULT_PROP.$token" else RESULT_PROP
         try {
             runCatching { Looper.prepareMainLooper() }
-            setProp(RESULT_PROP, "0")
 
             val at = Class.forName("android.app.ActivityThread")
             val thread = at.getMethod("systemMain").invoke(null)
             val ctx = at.getMethod("getSystemContext").invoke(thread) as Context
 
             val mgr = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-            val channel = mgr.initialize(ctx, Looper.getMainLooper(), null)
+            val callbackThread = android.os.HandlerThread("wfd-cb").apply { start() }
+            val channel = mgr.initialize(ctx, callbackThread.looper, null)
 
             val wfdCls = Class.forName("android.net.wifi.p2p.WifiP2pWfdInfo")
             val info = wfdCls.getDeclaredConstructor().newInstance()
+            val enabled = !disable
             // 这台 ROM 用 setEnabled/isEnabled，AOSP 用 setWfdEnabled；两个都容错尝试。
-            if (!invokeIfPresent(wfdCls, info, "setEnabled", Boolean::class.javaPrimitiveType, true)) {
-                invokeIfPresent(wfdCls, info, "setWfdEnabled", Boolean::class.javaPrimitiveType, true)
+            if (!invokeIfPresent(wfdCls, info, "setEnabled", Boolean::class.javaPrimitiveType, enabled)) {
+                invokeIfPresent(wfdCls, info, "setWfdEnabled", Boolean::class.javaPrimitiveType, enabled)
             }
             val primarySink = runCatching { wfdCls.getField("DEVICE_TYPE_PRIMARY_SINK").getInt(null) }
                 .getOrDefault(1)
             invokeIfPresent(wfdCls, info, "setDeviceType", Int::class.javaPrimitiveType, primarySink)
-            invokeIfPresent(wfdCls, info, "setSessionAvailable", Boolean::class.javaPrimitiveType, true)
+            invokeIfPresent(wfdCls, info, "setSessionAvailable", Boolean::class.javaPrimitiveType, enabled)
             invokeIfPresent(wfdCls, info, "setControlPort", Int::class.javaPrimitiveType, port)
             invokeIfPresent(wfdCls, info, "setMaxThroughput", Int::class.javaPrimitiveType, 50)
 
             // 有的 ROM 是 setWFDInfo，有的是 setWfdInfo；两个都试。
-            val args = arrayOf(
+            val signature = arrayOf(
                 WifiP2pManager.Channel::class.java,
                 wfdCls,
                 WifiP2pManager.ActionListener::class.java
             )
-            val method = runCatching { WifiP2pManager::class.java.getMethod("setWFDInfo", *args) }
-                .getOrElse { WifiP2pManager::class.java.getMethod("setWfdInfo", *args) }
-            method.invoke(mgr, channel, info, null)
-            Log.i(TAG, "setWFDInfo invoked (port=$port)")
-            Thread.sleep(1500)
-            setProp(RESULT_PROP, "1")
-            Log.i(TAG, "done")
+            val method = runCatching { WifiP2pManager::class.java.getMethod("setWFDInfo", *signature) }
+                .getOrElse { WifiP2pManager::class.java.getMethod("setWfdInfo", *signature) }
+
+            // Report the actual asynchronous result, never a fixed sleep.
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val listener = object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    setProp(resultProp, "success")
+                    latch.countDown()
+                }
+
+                override fun onFailure(reason: Int) {
+                    setProp(resultProp, "failure:$reason")
+                    latch.countDown()
+                }
+            }
+            method.invoke(mgr, channel, info, listener)
+            // Callback is delivered on the HandlerThread looper; the helper process can
+            // exit as soon as the result is known (or after the timeout).
+            val done = latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (!done) setProp(resultProp, "timeout")
+
+            if (disable) {
+                // Clearing the WFD info alone leaves the P2P group's probe responses
+                // advertising the sink; mirror WifiDirectManager.stop().
+                val cleanup = java.util.concurrent.CountDownLatch(2)
+                val cleanupListener = object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        cleanup.countDown()
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        cleanup.countDown()
+                    }
+                }
+                runCatching { mgr.clearLocalServices(channel, cleanupListener) }
+                runCatching { mgr.removeGroup(channel, cleanupListener) }
+                cleanup.await(3, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            runCatching { callbackThread.quitSafely() }
         } catch (t: Throwable) {
-            Log.e(TAG, "failed: ${t}", t)
+            setProp(resultProp, "error:${t.javaClass.simpleName}")
+            Log.e(TAG, "failed: $t", t)
         } finally {
             System.exit(0)
         }

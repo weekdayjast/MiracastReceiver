@@ -1,7 +1,6 @@
 package top.jast.miracastreceiver.miracast
 
 import android.content.Context
-import top.jast.miracastreceiver.BuildConfig
 import timber.log.Timber
 import java.io.File
 /**
@@ -20,6 +19,10 @@ object WfdRootHelper {
 
     private const val BINARY_NAME = "libwfdctl.so"
 
+    /** Token of the successful framework advertisement, used for symmetric stop. */
+    @Volatile private var lastFrameworkToken: String? = null
+    @Volatile private var lastFrameworkPort: Int = 7236
+
     /** wpa_supplicant 控制 socket 的常见位置，按新旧顺序尝试。 */
     private val CTRL_SOCKET_PATHS = listOf(
         "/data/vendor/wifi/wpa/sockets/p2p0",
@@ -35,8 +38,8 @@ object WfdRootHelper {
      *   0032 → 最大吞吐 50 Mbps
      * 前面的 0006 是子元素长度字段，wpa_supplicant 要求连长度一起给。
      */
-    private fun subelemHex(controlPort: Int, maxThroughputMbps: Int = 50, uibc: Boolean = false): String =
-        "0006" + (if (uibc) "0111" else "0011") +
+    private fun subelemHex(controlPort: Int, maxThroughputMbps: Int = 50): String =
+        "0006" + "0011" +
             "%04x".format(controlPort) + "%04x".format(maxThroughputMbps)
 
     /**
@@ -51,14 +54,14 @@ object WfdRootHelper {
     fun advertiseSinkResult(context: Context, controlPort: Int = 7236): AdvertiseResult {
         if (!isRootAvailable()) {
             // No su on this device. Some vendor ROMs ship a system-uid executor; use it
-            // to open the 0770 wpa_supplicant path and write the WFD IE without root.
-            // Guard on the package so other devices see no behaviour change at all.
-            if (isSystemExecutorAvailable(context) &&
-                advertiseViaSystemExecutor(context, controlPort)
-            ) {
-                return AdvertiseResult.COMMAND_SENT
+            // to run the framework API without widening any system path permissions.
+            if (!isSystemExecutorAvailable(context)) return AdvertiseResult.ROOT_UNAVAILABLE
+            return if (advertiseViaSystemExecutor(context, controlPort)) {
+                AdvertiseResult.COMMAND_SENT
+            } else {
+                // A failed/timed-out framework call must not surface as ROOT_UNAVAILABLE.
+                AdvertiseResult.COMMAND_FAILED
             }
-            return AdvertiseResult.ROOT_UNAVAILABLE
         }
         val binary = File(context.applicationInfo.nativeLibraryDir, BINARY_NAME)
         if (!binary.exists()) {
@@ -86,68 +89,36 @@ object WfdRootHelper {
     }
 
     /**
-     * 无 root 路径：借厂商的 system(uid 1000) 执行器完成同一件事。
+     * 无 root 路径：借厂商的 system(uid 1000) 执行器跑 [WfdSystemMain]。
      *
-     * 关键点（实测）：
-     *  - /data/vendor 及 wifi 子目录是 0770 wifi:wifi，普通应用连目录都进不去；
-     *    init 的 `vendor.jmgo.hal.change.permission` 触发器会 chmod 0664 + chown system，
-     *    之后 uid 1000 作为属主可以 chmod 777 打开路径。
-     *  - dgram ctrl 必须整包发送、末尾不能带换行，否则 WFD_SUBELEM_SET 会被静默丢弃。
+     * 只走 framework 路径：它由 ActionListener 返回真实结果，且不需要放宽
+     * /data/vendor 或 supplicant socket 的权限。framework 不可用时返回 false，
+     * 不再用 777/666 打开系统路径。
      */
-    fun advertiseViaSystemExecutor(context: Context, controlPort: Int = 7236): Boolean {
-        // Preferred: run WfdSystemMain as uid 1000 and use the framework API directly.
-        // The framework cannot express the UIBC bits, so UIBC always uses the supplicant path.
-        if (!BuildConfig.UIBC_ENABLED && advertiseViaFramework(context, controlPort)) return true
-
-        // Fallback for ROMs where the framework path is unavailable: drive wpa_supplicant.
-        val subelem = subelemHex(controlPort, uibc = BuildConfig.UIBC_ENABLED)
-        val socket = File(CTRL_SOCKET_PATHS.first())
-        val dirs = listOf(
-            "/data/vendor",
-            "/data/vendor/wifi",
-            "/data/vendor/wifi/wpa",
-            "/data/vendor/wifi/wpa/sockets"
-        )
-        // The vendor executor tokenizes the command (no shell), so every step must be a
-        // simple executable plus plain arguments — no pipes, redirections or semicolons.
-        for (d in dirs) {
-            SystemExecClient.exec(context, "setprop vendor.jmgo.hal.change.permission $d", 10_000)
-            Thread.sleep(900)
-            SystemExecClient.exec(context, "chmod 777 $d", 10_000)
-        }
-        SystemExecClient.exec(context, "setprop vendor.jmgo.hal.change.permission $socket", 10_000)
-        Thread.sleep(900)
-        SystemExecClient.exec(context, "chmod 666 $socket", 10_000)
-
-        // wpa_cli speaks the ctrl protocol itself, so no stdin pipeline is needed.
-        val cli = "/vendor/bin/wpa_cli"
-        SystemExecClient.exec(context, "$cli -p /data/vendor/wifi/wpa/sockets -i p2p0 SET wifi_display 1", 20_000)
-        SystemExecClient.exec(context, "$cli -p /data/vendor/wifi/wpa/sockets -i p2p0 WFD_SUBELEM_SET 0 $subelem", 20_000)
-        if (BuildConfig.UIBC_ENABLED) {
-            // WFD Extended Capability (subelement 7): 2-byte bitmap, B0 = UIBC support.
-            SystemExecClient.exec(context, "$cli -p /data/vendor/wifi/wpa/sockets -i p2p0 WFD_SUBELEM_SET 7 00020001", 20_000)
-        }
-
-        val ok = socket.exists()
-        Timber.i("WFD: system-executor inject %s (socket exists=%s)", if (ok) "ok" else "failed", ok)
-        return ok
-    }
+    fun advertiseViaSystemExecutor(context: Context, controlPort: Int = 7236): Boolean =
+        advertiseViaFramework(context, controlPort)
 
     /**
      * 以 uid 1000 运行 [WfdSystemMain]（app_process），直接调用框架的
-     * `WifiP2pManager.setWFDInfo()`。这是最干净的路径：由 framework 自己把
-     * wifi_display / WFD 子元素写进 supplicant，不需要打开 socket 路径。
+     * `WifiP2pManager.setWFDInfo()`。
      *
-     * 成功与否通过 `debug.jmgo.wfd.framework` 属性回传（该进程与 App 不在同一进程）。
+     * 每次运行使用独立 token，helper 把本次 ActionListener 的真实结果写到
+     * `debug.jmgo.wfd.framework.<token>`；旧的成功属性不会被误读。
      */
     fun advertiseViaFramework(context: Context, controlPort: Int = 7236): Boolean {
         val apk = context.applicationInfo?.sourceDir ?: return false
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
         val cmd = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
-            "top.jast.miracastreceiver.miracast.WfdSystemMain $controlPort"
+            "top.jast.miracastreceiver.miracast.WfdSystemMain $controlPort $token"
         SystemExecClient.exec(context, cmd, 25_000)
-        Thread.sleep(1_000)
-        val ok = readSystemProperty("debug.jmgo.wfd.framework") == "1"
-        Timber.i("WFD: framework setWFDInfo %s", if (ok) "ok" else "failed")
+        val value = readSystemProperty(resultProp)
+        val ok = value == "success"
+        if (ok) {
+            lastFrameworkToken = token
+            lastFrameworkPort = controlPort
+        }
+        Timber.i("WFD: framework setWFDInfo %s (result=%s)", if (ok) "ok" else "failed", value)
         return ok
     }
 
@@ -175,8 +146,25 @@ object WfdRootHelper {
         return true
     }
 
-    /** 撤销 WFD 广播（关闭投屏接收时调用，避免一直对外宣告自己是显示器）。 */
+    /** 撤销 WFD 广播（关闭投屏接收/退出应用时调用），走与启用相同的路径。 */
     fun stopAdvertising(context: Context): Boolean {
+        val advertised = lastFrameworkToken
+        // Also run a best-effort framework disable when the advertisement may have been
+        // left behind by a previous process (app killed while enabling) or a restart.
+        if (advertised != null || isSystemExecutorAvailable(context)) {
+            val apk = context.applicationInfo?.sourceDir ?: return false
+            val token = System.nanoTime().toString()
+            val resultProp = "debug.jmgo.wfd.framework.$token"
+            val cmd = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+                "top.jast.miracastreceiver.miracast.WfdSystemMain $lastFrameworkPort $token disable"
+            SystemExecClient.exec(context, cmd, 25_000)
+            val value = readSystemProperty(resultProp)
+            val ok = value == "success"
+            if (ok) lastFrameworkToken = null
+            Timber.i("WFD: framework stop %s (result=%s)", if (ok) "ok" else "failed", value)
+            if (ok || advertised != null) return ok
+        }
+        // Root fallback for devices that advertised through the su helper.
         val binary = File(context.applicationInfo.nativeLibraryDir, BINARY_NAME)
         if (!binary.exists()) return false
         val socketPath = CTRL_SOCKET_PATHS.firstOrNull { runAsRoot("ls $it") } ?: return false

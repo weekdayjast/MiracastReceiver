@@ -57,7 +57,7 @@ class RtpReceiver(
     private data class Payload(val sequence: Int, val data: ByteArray, val arrivedMs: Long)
     private val payloadQueue = ArrayBlockingQueue<Payload>(256)
     private val decoderStopped = CountDownLatch(1)
-    @Volatile var queueDrops = 0L
+    @Volatile private var queueDrops = 0L
 
     @Volatile
     var packetsLost = 0L
@@ -80,13 +80,13 @@ class RtpReceiver(
         var active: RtpReceiver? = null
     }
 
-    @Synchronized fun start() {
+    @Synchronized fun start(publishActive: Boolean = true) {
         if (isRunning) {
             Timber.w("RTP Receiver already running")
             return
         }
 
-        active = this
+        if (publishActive) active = this
         isRunning = true
 
         scope.launch { runDecoder() }
@@ -210,7 +210,8 @@ class RtpReceiver(
         return if (headerLength < length) headerLength else -1
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
+        if (!isRunning) return
         isRunning = false
         renderer.requestStop()
         socket?.close()
