@@ -393,7 +393,8 @@ internal class UxPlayReceiver(
             StreamStats.videoHeight = h.toInt()
             StreamStats.videoCodec = MediaFormat.MIMETYPE_VIDEO_AVC
             mirror.setResolution(w.toInt(), h.toInt())
-            Logger.i("UxPlay mirror size: ${w.toInt()}x${h.toInt()}")
+            android.util.Log.i("AirPlayDisplay",
+                "Mirror input: source=${srcW.toInt()}x${srcH.toInt()}, video=${w.toInt()}x${h.toInt()}")
         }
     }
     override fun onMirrorRunning(running: Boolean) {
