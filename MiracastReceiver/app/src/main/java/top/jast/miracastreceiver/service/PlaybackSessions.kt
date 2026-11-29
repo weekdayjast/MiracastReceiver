@@ -17,12 +17,12 @@ object PlaybackSessions {
     private val manager = PlaybackSessionManager()
     private var audio: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
-    private var focusHeld = false
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            onMain { stop() }
-        }
-    }
+    private var legacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+    private val focus: PlaybackFocusController = PlaybackFocusController(
+        request = { onLost -> requestFocus(onLost) },
+        abandon = { abandonFocus() },
+        onLost = { stop() }
+    )
 
     fun <T> onMain(block: () -> T): T =
         if (Looper.myLooper() == Looper.getMainLooper()) block()
@@ -31,26 +31,12 @@ object PlaybackSessions {
     fun begin(context: Context, source: Source, transportId: String? = null, stop: () -> Unit): Session? = onMain {
         audio = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val session = try { manager.begin(source, transportId, stop) } catch (error: Exception) {
-            abandonFocus()
+            focus.release()
             throw error
         }
-        if (!focusHeld) {
-            val result = if (Build.VERSION.SDK_INT >= 26) {
-                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
-                    .setOnAudioFocusChangeListener(focusListener).build()
-                focusRequest = request
-                audio!!.requestAudioFocus(request)
-            } else {
-                @Suppress("DEPRECATION")
-                audio!!.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-            }
-            focusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }
-        if (focusHeld) session else {
+        if (focus.acquire(source)) session else {
             manager.end(session)
-            abandonFocus()
+            focus.release()
             null
         }
     }
@@ -62,17 +48,38 @@ object PlaybackSessions {
     }
     fun end(id: Long, disconnect: Boolean = true) = onMain {
         manager.active?.takeIf { it.id == id }?.let { manager.end(it, disconnect) }
-        if (manager.active == null) abandonFocus()
+        if (manager.active == null) focus.release()
     }
-    fun stop() = onMain { try { manager.stop() } finally { abandonFocus() } }
+    fun stop(): Unit = onMain { try { manager.stop() } finally { focus.release() } }
+
+    private fun requestFocus(onLost: () -> Unit): Boolean {
+        val listener = AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                onMain { onLost() }
+            }
+        }
+        val result = if (Build.VERSION.SDK_INT >= 26) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                .setOnAudioFocusChangeListener(listener).build()
+            focusRequest = request
+            audio!!.requestAudioFocus(request)
+        } else {
+            legacyFocusListener = listener
+            @Suppress("DEPRECATION")
+            audio!!.requestAudioFocus(listener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        }
+        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
 
     private fun abandonFocus() {
         if (Build.VERSION.SDK_INT >= 26) focusRequest?.let { audio?.abandonAudioFocusRequest(it) }
-        else {
+        else legacyFocusListener?.let { listener ->
             @Suppress("DEPRECATION")
-            audio?.abandonAudioFocus(focusListener)
+            audio?.abandonAudioFocus(listener)
         }
         focusRequest = null
-        focusHeld = false
+        legacyFocusListener = null
     }
 }
