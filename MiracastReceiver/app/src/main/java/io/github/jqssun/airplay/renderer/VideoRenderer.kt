@@ -33,7 +33,7 @@ class VideoRenderer(ctx: Context) {
 
     var enforceSdr = true
     var keyAllowFrameDrop = true
-    var scheduledOutputBufferRelease = true
+    var scheduledOutputBufferRelease = false
     var benchmarkLog = false
     var benchmarkLogCallback: ((String) -> Unit)? = null
     private var _framesThisSec = 0
@@ -248,21 +248,33 @@ class VideoRenderer(ctx: Context) {
         }
         codec = c
         codecName = (if (h265) "H.265" else "H.264") + " (${c.name})"
+        // Screen mirroring may stop sending as soon as the screen is static.
+        // MediaCodec is asynchronous: the first frame may only become available
+        // after feedFrame() has returned. Drain independently of incoming data.
+        MirrorOutputDrain(lock, isCurrent = { codec === c }, drain = ::drainOutput,
+            onError = { e ->
+                Log.w(TAG, "Output drain failed, resetting", e)
+                stopCodec()
+            }).start()
     }
 
     private fun stopCodec() {
+        // Invalidate the output worker before releasing its MediaCodec. All
+        // codec access (including the worker) is serialized by lock.
+        val previous = codec
+        codec = null
+        lock.notifyAll()
         _frameIntervalIdx = 0
         _frameIntervalCount = 0
         _lastOutputFrameNs = 0L
         _ptsBaseUs = Long.MIN_VALUE
         _wallBaseNs = 0L
-        codec?.let {
+        previous?.let {
             try {
                 it.stop()
                 it.release()
             } catch (_: Exception) {}
         }
-        codec = null
     }
 
     private fun drainOutput() {
@@ -270,7 +282,9 @@ class VideoRenderer(ctx: Context) {
         val info = MediaCodec.BufferInfo()
         while (true) {
             val idx = c.dequeueOutputBuffer(info, 0)
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
             if (idx < 0) break
+            if (_lastOutputFrameNs == 0L) Log.i(TAG, "First mirror frame decoded: $codecName ${videoWidth}x${videoHeight}")
             _recordOutputFrameTime()
             if (scheduledOutputBufferRelease) {
                 // schedule frame at VSYNC matching its NTP presentation time

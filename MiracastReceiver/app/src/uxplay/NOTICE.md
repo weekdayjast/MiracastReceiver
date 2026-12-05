@@ -10,7 +10,7 @@ native-patches/ contains upstream integration patches 0001–0009 and local comp
 
 This build uses native INFO logging. Temporary playback-info snapshot/response probes (patch 0010) are excluded. SHA-256 of ARM32 libairplay_native.so: 06f4782734a02e1d5572eb196b822a6e2eb12106f73351db0c1b885516fa90e8.
 
-HLS video uses Media3 with sender-selected subtitles. Other URLs retain the baseline Android MediaPlayer path with Media3 fallback for unsupported/malformed media. Screen mirroring uses the imported H.264 MediaCodec/EGL renderer and native mirror audio. HEVC mirroring and independent audio-only output are not enabled by this adapter.
+HLS video uses Media3 with sender-selected subtitles. Other URLs retain the baseline Android MediaPlayer path with Media3 fallback for unsupported/malformed media. Screen mirroring uses the MediaCodec/EGL renderer and native mirror audio; HEVC is advertised only when a suitable decoder supports the requested display size and frame rate, otherwise AVC remains available. Decoder output is drained independently of incoming mirror updates. Independent audio-only output is not enabled by this adapter.
 
 These source files retain their upstream license obligations. This optional native integration is not covered solely by the root project's MIT license.
 

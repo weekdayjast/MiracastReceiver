@@ -32,6 +32,8 @@
 
 static int ctrl_fd = -1;
 static char local_path[108];
+static char last_reply[4096];
+static int received_reply;
 
 static int ctrl_open(const char *server_path)
 {
@@ -86,6 +88,8 @@ static int ctrl_request(const char *cmd)
     char reply[4096];
     struct timeval tv;
     ssize_t n;
+    last_reply[0] = '\0';
+    received_reply = 0;
 
     if (send(ctrl_fd, cmd, strlen(cmd), 0) < 0) {
         fprintf(stderr, "send(%s) failed: %s\n", cmd, strerror(errno));
@@ -97,8 +101,11 @@ static int ctrl_request(const char *cmd)
     setsockopt(ctrl_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     n = recv(ctrl_fd, reply, sizeof(reply) - 1, 0);
-    if (n > 0) {
+    if (n >= 0) {
         reply[n] = '\0';
+        received_reply = 1;
+        snprintf(last_reply, sizeof(last_reply), "%s", reply);
+        last_reply[strcspn(last_reply, "\r\n")] = '\0';
         printf("%s -> %s\n", cmd, reply);
         /* An explicit rejection is different from an SELinux-blocked reply. */
         if (strncmp(reply, "FAIL", 4) == 0 || strncmp(reply, "UNKNOWN COMMAND", 15) == 0)
@@ -106,6 +113,26 @@ static int ctrl_request(const char *cmd)
     } else {
         /* 回包被 SELinux 挡下时走这里，命令通常已生效 */
         printf("%s -> (sent, no reply)\n", cmd);
+    }
+    return 0;
+}
+
+/* Local helper command: never trust wifi_display_on as evidence of a sink IE.
+ * A blocked/unsupported GET still permits the idempotent SET. A readable but
+ * different IE after SET is an actual failure, not successful advertising. */
+static int ensure_sink(const char *hex)
+{
+    char command[128];
+    ctrl_request("WFD_SUBELEM_GET 0");
+    if (strcmp(last_reply, hex) == 0)
+        return 0;
+    snprintf(command, sizeof(command), "WFD_SUBELEM_SET 0 %s", hex);
+    if (ctrl_request(command) < 0)
+        return -1;
+    if (ctrl_request("WFD_SUBELEM_GET 0") == 0 && received_reply &&
+        strcmp(last_reply, hex) != 0) {
+        fprintf(stderr, "WFD sink IE readback mismatch\n");
+        return -1;
     }
     return 0;
 }
@@ -126,7 +153,9 @@ int main(int argc, char *argv[])
     }
 
     for (i = 2; i < argc; i++) {
-        if (ctrl_request(argv[i]) < 0)
+        int result = strncmp(argv[i], "ENSURE_SINK ", 12) == 0
+            ? ensure_sink(argv[i] + 12) : ctrl_request(argv[i]);
+        if (result < 0)
             rc = 1;
     }
 

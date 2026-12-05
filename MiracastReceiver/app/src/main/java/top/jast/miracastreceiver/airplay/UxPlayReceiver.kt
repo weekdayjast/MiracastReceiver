@@ -34,6 +34,8 @@ internal class UxPlayReceiver(
     private val nativeWorker = Executors.newSingleThreadExecutor()
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val registrations = mutableListOf<NsdManager.RegistrationListener>()
+    private val registeredServices = linkedMapOf<String, AirPlayMdnsPacket.Service>()
+    private var ethernetAdvertiser: EthernetMdnsAdvertiser? = null
     @Volatile private var discoveryGeneration = 0
     private var listeningPort = 0
     private var airplayTxtRecords: Map<String, String> = emptyMap()
@@ -75,7 +77,10 @@ internal class UxPlayReceiver(
 
     fun start() = main.post {
         if (stopped) return@post
-        mirror.selectDecoders(1920, 1080, 30, false)
+        val (mirrorWidth, mirrorHeight) = displayResolution
+        // iOS can send an HEVC configuration even when the receiver used to
+        // advertise AVC only. Enable multi-codec only with a usable decoder.
+        val hevcEnabled = mirror.selectDecoders(mirrorWidth, mirrorHeight, 30, null)
         UxPlaySubtitles.clear()
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         multicastLock = wifi.createMulticastLock("miracast_uxplay").apply {
@@ -100,7 +105,8 @@ internal class UxPlayReceiver(
                 NativeBridge.nativeSetHlsEnabled(created, true)
                 NativeBridge.nativeSetFeature(created, NativeBridge.FT_MIRROR, true)
                 NativeBridge.nativeSetFeature(created, NativeBridge.FT_AUDIO, true)
-                NativeBridge.nativeSetH265Enabled(created, false)
+                NativeBridge.nativeSetH265Enabled(created, hevcEnabled)
+                Logger.i("UxPlay mirror capabilities: HEVC=$hevcEnabled, ${mirrorWidth}x${mirrorHeight}@30")
                 NativeBridge.nativeSetCodecs(created, true, true)
                 val (width, height) = displayResolution
                 NativeBridge.nativeSetDisplaySize(created, width, height, 30)
@@ -140,8 +146,17 @@ internal class UxPlayReceiver(
         val generation = discoveryGeneration
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {
-                Logger.i("UxPlay registered $type as ${info.serviceName}")
-                if (type == "_airplay._tcp" && !stopped && generation == discoveryGeneration) onAdvertising(info.serviceName)
+                main.post {
+                    if (stopped || generation != discoveryGeneration) return@post
+                    Logger.i("UxPlay registered $type as ${info.serviceName}")
+                    registeredServices[type] = AirPlayMdnsPacket.Service(
+                        info.serviceName, type, portNumber, txt.mapValues { it.value.toByteArray(Charsets.UTF_8) })
+                    if (type == "_airplay._tcp") onAdvertising(info.serviceName)
+                    if (registeredServices.size == 2 && android.os.Build.VERSION.SDK_INT < 34 && ethernetAdvertiser == null) {
+                        ethernetAdvertiser = EthernetMdnsAdvertiser(context, registeredServices.values.toList(),
+                            NetworkUtils.getAirPlayDeviceId(context).replace(":", "")).also { it.start() }
+                    }
+                }
             }
             override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
                 Logger.w("UxPlay registration failed: $type error=$errorCode")
@@ -169,6 +184,9 @@ internal class UxPlayReceiver(
         name = newName
         if (listeningPort == 0) return@post
         discoveryGeneration++
+        ethernetAdvertiser?.stop()
+        ethernetAdvertiser = null
+        registeredServices.clear()
         registrations.forEach { listener -> runCatching { nsd.unregisterService(listener) } }
         registrations.clear()
         publishDiscovery()
@@ -251,6 +269,9 @@ internal class UxPlayReceiver(
 
     private fun releaseDiscovery() {
         discoveryGeneration++
+        ethernetAdvertiser?.stop()
+        ethernetAdvertiser = null
+        registeredServices.clear()
         listeningPort = 0
         registrations.forEach { runCatching { nsd.unregisterService(it) } }
         registrations.clear()
@@ -382,6 +403,11 @@ internal class UxPlayReceiver(
     override fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {
         synchronized(mirror) {
             if (!stopped && mirrorFrames.acceptsFrames && !hlsPlaying) {
+                val mime = if (isH265) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+                if (StreamStats.videoCodec != mime) Logger.i("UxPlay mirror bitstream: $mime")
+                StreamStats.videoCodec = mime
+                StreamStats.videoBytesTotal += data.size
+                StreamStats.videoFramesTotal++
                 mirror.feedFrame(data, ntpTimeNs, isH265)
             }
         }
@@ -391,7 +417,6 @@ internal class UxPlayReceiver(
             if (stopped || w <= 0 || h <= 0) return
             StreamStats.videoWidth = w.toInt()
             StreamStats.videoHeight = h.toInt()
-            StreamStats.videoCodec = MediaFormat.MIMETYPE_VIDEO_AVC
             mirror.setResolution(w.toInt(), h.toInt())
             android.util.Log.i("AirPlayDisplay",
                 "Mirror input: source=${srcW.toInt()}x${srcH.toInt()}, video=${w.toInt()}x${h.toInt()}")

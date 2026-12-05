@@ -65,6 +65,9 @@ class DecoderSelector(private val ctx: Context) {
 
     fun hevc(avc: MediaCodecInfo?, w: Int, h: Int, fps: Int, force: Boolean): MediaCodecInfo? {
         val info = _probableSafe(HEVC, -1) ?: return null
+        // A whitelisted decoder is not necessarily capable of the TV's native
+        // resolution. Do not invite an HEVC stream it cannot configure.
+        if (!runCatching { _canMeet(info.videoCaps(HEVC), w, h, fps) }.getOrDefault(false)) return null
         if (force || _hevcWhitelisted(info)) return info
         Log.i(TAG, "hevc decoder not whitelisted: ${info.name}")
         val avcCaps = avc?.videoCaps(AVC) ?: return null
