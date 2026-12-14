@@ -31,6 +31,7 @@ import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
 import top.jast.miracastreceiver.miracast.WfdRootHelper
+import top.jast.miracastreceiver.BuildConfig
 import top.jast.miracastreceiver.miracast.WfdServer
 import top.jast.miracastreceiver.miracast.WifiDirectManager
 import top.jast.miracastreceiver.util.AppLanguage
@@ -266,7 +267,7 @@ class CastReceiverService : Service() {
     }
 
     private fun initWfdServer() {
-        wfdServer = WfdServer(this, 7236).apply {
+        wfdServer = WfdServer(this, 7236, uibcEnabled = BuildConfig.UIBC_ENABLED).apply {
             onSenderDisconnected = { wifiDirectManager.disconnectSender() }
             onConnectionRequested = { clientName, clientAddress ->
                 Timber.i("Miracast connection requested: $clientName from $clientAddress")
@@ -565,6 +566,11 @@ class CastReceiverService : Service() {
         updateCastPlus()
 
         Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
+        if (BuildConfig.DEBUG) {
+            runCatching {
+                Timber.i("EDID check: %s", top.jast.miracastreceiver.miracast.WfdDisplayEdid.toM3Value(this))
+            }.onFailure { Timber.w(it, "EDID check failed") }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

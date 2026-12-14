@@ -93,7 +93,7 @@
             android:name=".ui.CastPlusPlayerActivity"
             android:exported="false"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="fullSensor"
             android:theme="@style/Theme.Leanback.Fullscreen" />
 
         <!-- Translucent dialogs must not lock orientation: Android 8.0 rejects this in Activity.onCreate. -->

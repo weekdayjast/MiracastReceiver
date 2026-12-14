@@ -59,6 +59,7 @@ object WfdSystemMain {
             invokeIfPresent(wfdCls, info, "setSessionAvailable", Boolean::class.javaPrimitiveType, enabled)
             invokeIfPresent(wfdCls, info, "setControlPort", Int::class.javaPrimitiveType, port)
             invokeIfPresent(wfdCls, info, "setMaxThroughput", Int::class.javaPrimitiveType, 50)
+            if (enabled) setUibcBit(wfdCls, info)
 
             // 有的 ROM 是 setWFDInfo，有的是 setWfdInfo；两个都试。
             val signature = arrayOf(
@@ -112,6 +113,16 @@ object WfdSystemMain {
         } finally {
             System.exit(0)
         }
+    }
+
+    /** UIBC support is WFD device-info bit 8; Android 16 exposes no public setter. */
+    private fun setUibcBit(wfdCls: Class<*>, info: Any) {
+        runCatching {
+            val field = wfdCls.getDeclaredField("mDeviceInfo")
+            field.isAccessible = true
+            field.setInt(info, field.getInt(info) or 0x100)
+            Log.i(TAG, "deviceInfo=0x${Integer.toHexString(field.getInt(info))}")
+        }.onFailure { Log.w(TAG, "UIBC bit not set: ${it.message}") }
     }
 
     private fun listApi() {
