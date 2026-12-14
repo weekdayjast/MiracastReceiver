@@ -585,31 +585,9 @@ class CastReceiverService : Service() {
         val systemEnabled = runCatching {
             android.provider.Settings.Global.getInt(contentResolver, "wifi_display_on", 0) == 1
         }.getOrDefault(false)
-        if (systemEnabled) {
-            ReceiverStatus.miracast = ReceiverStatus.Miracast.SYSTEM_MANAGED
-            // The switch alone does not prove that this ROM advertises a WFD sink.
-            // If it ships a system-uid executor, inject the IE through the framework.
-            if (rootAdvertisingPending) return
-            rootAdvertisingPending = true
-            rootAdvertisingAttempted = true
-            val appContext = applicationContext
-            Timber.i("Miracast: wifi_display_on=1, trying vendor system executor")
-            wfdRootExecutor.execute {
-                val ok = runCatching {
-                    WfdRootHelper.isSystemExecutorAvailable(appContext) &&
-                        WfdRootHelper.advertiseViaSystemExecutor(appContext)
-                }.getOrDefault(false)
-                mainHandler.post {
-                    rootAdvertisingPending = false
-                    if (!stopping && ok) {
-                        rootAdvertisingActive = true
-                        ReceiverStatus.miracast = ReceiverStatus.Miracast.ADVERTISING
-                        Timber.i("Miracast startup: injected sink IE via vendor system executor")
-                    }
-                }
-            }
-            return
-        }
+        // wifi_display_on is commonly a source-mode setting; it does not prove
+        // that a sink IE exists. Always attempt the same idempotent injection,
+        // including on rooted ROMs without a vendor system executor (#53).
         if (rootAdvertisingPending) return
         rootAdvertisingPending = true
         rootAdvertisingAttempted = true
@@ -631,6 +609,8 @@ class CastReceiverService : Service() {
                         result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE &&
                             wifiDirectManager.isWfdConfigured ->
                             ReceiverStatus.Miracast.ADVERTISING
+                        result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE && systemEnabled ->
+                            ReceiverStatus.Miracast.SYSTEM_MANAGED
                         result == WfdRootHelper.AdvertiseResult.ROOT_UNAVAILABLE ->
                             ReceiverStatus.Miracast.ROOT_REQUIRED
                         else -> ReceiverStatus.Miracast.SETUP_FAILED

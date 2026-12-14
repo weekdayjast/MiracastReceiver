@@ -58,6 +58,9 @@ class MdnsService(
     // Listeners track registration state; held to enable unregistration later
     private var airPlayListener: NsdManager.RegistrationListener? = null
     private var raopListener: NsdManager.RegistrationListener? = null
+    private var ethernetAdvertiser: EthernetMdnsAdvertiser? = null
+    private val registeredServices = linkedMapOf<String, AirPlayMdnsPacket.Service>()
+    private var registrationGeneration = 0
 
     // Count of how many services have confirmed registration.
     // Only when both reach 2 do we emit AirPlayState.ADVERTISING.
@@ -84,13 +87,15 @@ class MdnsService(
      * @param displayNameOverride User-configured display name from Settings.
      *   Pass `null` or blank to use the Android system device name.
      */
-    fun start(displayNameOverride: String? = null) {
+    @Synchronized fun start(displayNameOverride: String? = null) {
         if (isStarted) {
             Logger.w("MdnsService.start() called but already registered — ignoring")
             return
         }
         isStarted = true
+        registrationGeneration++
         registeredCount = 0
+        registeredServices.clear()
 
         val effectiveName = resolveDisplayName(displayNameOverride)
         Logger.i("Starting mDNS advertising as '$effectiveName'")
@@ -108,11 +113,17 @@ class MdnsService(
      *
      * Safe to call even if [start] was never called.
      */
-    fun stop() {
+    @Synchronized fun stop() {
         Logger.i("Stopping mDNS advertising")
+        registrationGeneration++
+        ethernetAdvertiser?.stop()
+        ethernetAdvertiser = null
+        registeredServices.clear()
         try {
-            airPlayListener?.let { nsdManager.unregisterService(it) }
-            raopListener?.let { nsdManager.unregisterService(it) }
+            listOfNotNull(airPlayListener, raopListener).forEach { listener ->
+                runCatching { nsdManager.unregisterService(listener) }
+                    .onFailure { Logger.w("Error unregistering mDNS service: ${it.message}") }
+            }
         } catch (e: Exception) {
             // Unregistration errors are non-fatal: service will expire via mDNS TTL
             Logger.e("Error unregistering mDNS services (non-fatal)", e)
@@ -175,6 +186,7 @@ class MdnsService(
         }
 
         airPlayListener = createRegistrationListener(
+            advertisedInfo = serviceInfo,
             serviceLabel = "_airplay._tcp",
             onRegisteredName = { actualName ->
                 // Detect collision auto-renaming: NsdManager appended " (2)", " (3)", etc.
@@ -222,6 +234,7 @@ class MdnsService(
         }
 
         raopListener = createRegistrationListener(
+            advertisedInfo = serviceInfo,
             serviceLabel = "_raop._tcp",
             onRegisteredName = null,  // RAOP name has MAC prefix — not shown to users
             onSuccess = { incrementAndCheckBothRegistered() },
@@ -239,6 +252,10 @@ class MdnsService(
     private fun incrementAndCheckBothRegistered() {
         registeredCount++
         if (registeredCount >= 2) {
+            if (android.os.Build.VERSION.SDK_INT < 34 && ethernetAdvertiser == null) {
+                ethernetAdvertiser = EthernetMdnsAdvertiser(context, registeredServices.values.toList(),
+                    NetworkUtils.getAirPlayDeviceId(context).replace(":", "")).also { it.start() }
+            }
             onStateChange(AirPlayState.ADVERTISING)
         }
     }
@@ -253,33 +270,45 @@ class MdnsService(
      * @param onFailure        Called on [onRegistrationFailed].
      */
     private fun createRegistrationListener(
+        advertisedInfo: NsdServiceInfo,
         serviceLabel: String,
         onRegisteredName: ((String) -> Unit)?,
         onSuccess: () -> Unit,
         onFailure: () -> Unit
     ): NsdManager.RegistrationListener {
+        val generation = registrationGeneration
         return object : NsdManager.RegistrationListener {
 
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                // NsdManager may append " (2)" to resolve name conflicts.
-                // Log the actual name so we can debug picker-visibility issues.
-                Logger.i("mDNS registered: $serviceLabel as '${serviceInfo.serviceName}'")
-                onRegisteredName?.invoke(serviceInfo.serviceName)
-                onSuccess()
+                synchronized(this@MdnsService) {
+                    if (!isStarted || generation != registrationGeneration) return
+                    // NsdManager may append " (2)" to resolve name conflicts.
+                    // Log the actual name so we can debug picker-visibility issues.
+                    Logger.i("mDNS registered: $serviceLabel as '${serviceInfo.serviceName}'")
+                    onRegisteredName?.invoke(serviceInfo.serviceName)
+                    val firstRegistration = serviceLabel !in registeredServices
+                    registeredServices[serviceLabel] = AirPlayMdnsPacket.Service(
+                        serviceInfo.serviceName, advertisedInfo.serviceType, advertisedInfo.port,
+                        advertisedInfo.attributes.mapValues { it.value.copyOf() })
+                    if (firstRegistration) onSuccess()
+                }
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                // Error codes from NsdManager:
-                //   FAILURE_ALREADY_ACTIVE (3) — already registered; treat as success
-                //   FAILURE_MAX_LIMIT (4)      — too many services (should not happen)
-                //   FAILURE_INTERNAL_ERROR (0) — system mDNS daemon issue
-                if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) {
-                    Logger.w("mDNS $serviceLabel already active — treating as success")
-                    onSuccess()
-                } else {
-                    Logger.e("mDNS registration FAILED for $serviceLabel, errorCode=$errorCode")
-                    isStarted = false
-                    onFailure()
+                synchronized(this@MdnsService) {
+                    if (!isStarted || generation != registrationGeneration) return
+                    // Error codes from NsdManager:
+                    //   FAILURE_ALREADY_ACTIVE (3) — already registered; treat as success
+                    //   FAILURE_MAX_LIMIT (4)      — too many services (should not happen)
+                    //   FAILURE_INTERNAL_ERROR (0) — system mDNS daemon issue
+                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE) {
+                        Logger.w("mDNS $serviceLabel already active — treating as success")
+                        onServiceRegistered(serviceInfo)
+                    } else {
+                        Logger.e("mDNS registration FAILED for $serviceLabel, errorCode=$errorCode")
+                        isStarted = false
+                        onFailure()
+                    }
                 }
             }
 

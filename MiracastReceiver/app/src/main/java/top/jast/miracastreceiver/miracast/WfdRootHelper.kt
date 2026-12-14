@@ -25,6 +25,8 @@ object WfdRootHelper {
 
     /** wpa_supplicant 控制 socket 的常见位置，按新旧顺序尝试。 */
     private val CTRL_SOCKET_PATHS = listOf(
+        "/data/vendor/wifi/wpa/sockets/p2p-dev-wlan0",
+        "/data/misc/wifi/sockets/p2p-dev-wlan0",
         "/data/vendor/wifi/wpa/sockets/p2p0",
         "/data/misc/wifi/sockets/p2p0",
         "/data/vendor/wifi/wpa/sockets/wlan0",
@@ -77,7 +79,7 @@ object WfdRootHelper {
 
         val cmd = "${binary.absolutePath} $socketPath " +
             "\"SET wifi_display 1\" " +
-            "\"WFD_SUBELEM_SET 0 ${subelemHex(controlPort)}\""
+            "\"ENSURE_SINK ${subelemHex(controlPort)}\""
 
         return if (runAsRoot(cmd)) {
             Timber.i("WFD: sink IE injected via $socketPath (control port $controlPort)")
