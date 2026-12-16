@@ -29,6 +29,10 @@ object WfdSystemMain {
             System.exit(0)
             return
         }
+        if (args.firstOrNull() == "name") {
+            setDeviceName(args)
+            return
+        }
         val port = args.getOrNull(0)?.toIntOrNull() ?: 7236
         val token = args.getOrNull(1).orEmpty()
         val disable = args.getOrNull(2) == "disable"
@@ -59,6 +63,7 @@ object WfdSystemMain {
             invokeIfPresent(wfdCls, info, "setSessionAvailable", Boolean::class.javaPrimitiveType, enabled)
             invokeIfPresent(wfdCls, info, "setControlPort", Int::class.javaPrimitiveType, port)
             invokeIfPresent(wfdCls, info, "setMaxThroughput", Int::class.javaPrimitiveType, 50)
+            if (enabled) setUibcBit(wfdCls, info)
 
             // 有的 ROM 是 setWFDInfo，有的是 setWfdInfo；两个都试。
             val signature = arrayOf(
@@ -113,6 +118,74 @@ object WfdSystemMain {
             System.exit(0)
         }
     }
+
+    /** UIBC support is WFD device-info bit 8; Android 16 exposes no public setter. */
+    private fun setUibcBit(wfdCls: Class<*>, info: Any) {
+        runCatching {
+            val field = wfdCls.getDeclaredField("mDeviceInfo")
+            field.isAccessible = true
+            field.setInt(info, field.getInt(info) or 0x100)
+            Log.i(TAG, "deviceInfo=0x${Integer.toHexString(field.getInt(info))}")
+        }.onFailure { Log.w(TAG, "UIBC bit not set: ${it.message}") }
+    }
+
+    /**
+     * Set the Wi-Fi Direct device name as uid 1000. Windows shows this name in
+     * the wireless display list instead of the supplicant's Android_XXXX default.
+     */
+    private fun setDeviceName(args: Array<String>) {
+        val token = args.getOrNull(1).orEmpty()
+        val encoded = args.getOrNull(2).orEmpty()
+        val resultProp = if (token.isNotEmpty()) "$RESULT_PROP.$token" else RESULT_PROP
+        try {
+            runCatching { Looper.prepareMainLooper() }
+
+            val at = Class.forName("android.app.ActivityThread")
+            val thread = at.getMethod("systemMain").invoke(null)
+            val ctx = at.getMethod("getSystemContext").invoke(thread) as Context
+
+            val mgr = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
+            val callbackThread = android.os.HandlerThread("wfd-name").apply { start() }
+            val channel = mgr.initialize(ctx, callbackThread.looper, null)
+            val name = decodeName(encoded) ?: throw IllegalArgumentException("bad name")
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val listener = object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    setProp(resultProp, "success")
+                    Log.i(TAG, "device name set: $name")
+                    latch.countDown()
+                }
+
+                override fun onFailure(reason: Int) {
+                    setProp(resultProp, "failure:$reason")
+                    Log.w(TAG, "device name failed: $reason")
+                    latch.countDown()
+                }
+            }
+            WifiP2pManager::class.java.getMethod(
+                "setDeviceName",
+                WifiP2pManager.Channel::class.java,
+                String::class.java,
+                WifiP2pManager.ActionListener::class.java
+            ).invoke(mgr, channel, name, listener)
+            val done = latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (!done) setProp(resultProp, "timeout")
+            runCatching { callbackThread.quitSafely() }
+        } catch (t: Throwable) {
+            setProp(resultProp, "error:${t.javaClass.simpleName}")
+            Log.e(TAG, "set name failed: $t", t)
+        } finally {
+            System.exit(0)
+        }
+    }
+
+    private fun decodeName(encoded: String): String? = runCatching {
+        val bytes = android.util.Base64.decode(
+            encoded,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP
+        )
+        String(bytes, Charsets.UTF_8).takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     private fun listApi() {
         runCatching {

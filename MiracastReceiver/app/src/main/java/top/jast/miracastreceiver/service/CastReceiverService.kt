@@ -31,6 +31,7 @@ import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
 import top.jast.miracastreceiver.miracast.WfdRootHelper
+import top.jast.miracastreceiver.BuildConfig
 import top.jast.miracastreceiver.miracast.WfdServer
 import top.jast.miracastreceiver.miracast.WifiDirectManager
 import top.jast.miracastreceiver.util.AppLanguage
@@ -266,7 +267,7 @@ class CastReceiverService : Service() {
     }
 
     private fun initWfdServer() {
-        wfdServer = WfdServer(this, 7236).apply {
+        wfdServer = WfdServer(this, 7236, uibcEnabled = BuildConfig.UIBC_ENABLED).apply {
             onSenderDisconnected = { wifiDirectManager.disconnectSender() }
             onConnectionRequested = { clientName, clientAddress ->
                 Timber.i("Miracast connection requested: $clientName from $clientAddress")
@@ -553,8 +554,16 @@ class CastReceiverService : Service() {
         googleCastReceiver.start()
 
         // 启动 Windows 无线显示器（Miracast/WFD）
+        // Set the P2P device name before createGroup so the group SSID/probe
+        // responses use the app's display name instead of Android_XXXX.
         // Inject after onGroupCreated: createGroup is asynchronous and can overwrite WFD IE.
-        wifiDirectManager.start()
+        val appContext = applicationContext
+        wfdRootExecutor.execute {
+            runCatching {
+                WfdRootHelper.setDeviceName(appContext, DeviceInfoProvider(appContext).getDeviceName())
+            }
+            mainHandler.post { if (!stopping) wifiDirectManager.start() }
+        }
         mainHandler.postDelayed({
             if (!stopping && ReceiverStatus.miracast == ReceiverStatus.Miracast.CHECKING) {
                 ReceiverStatus.miracast = ReceiverStatus.Miracast.SETUP_FAILED
@@ -565,6 +574,11 @@ class CastReceiverService : Service() {
         updateCastPlus()
 
         Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
+        if (BuildConfig.DEBUG) {
+            runCatching {
+                Timber.i("EDID check: %s", top.jast.miracastreceiver.miracast.WfdDisplayEdid.toM3Value(this))
+            }.onFailure { Timber.w(it, "EDID check failed") }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -628,7 +642,7 @@ class CastReceiverService : Service() {
             if (!stopping) {
                 val name = DeviceInfoProvider(appContext).getDeviceName()
                 if (!WfdRootHelper.setDeviceName(appContext, name)) {
-                    Timber.w("WFD: could not sync P2P device name via root")
+                    Timber.w("WFD: could not sync P2P device name")
                 }
             }
         }

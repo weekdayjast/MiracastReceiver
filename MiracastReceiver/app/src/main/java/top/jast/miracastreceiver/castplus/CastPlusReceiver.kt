@@ -4,16 +4,18 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.huawei.castpluskit.*
 import top.jast.miracastreceiver.discovery.DeviceInfoProvider
 import top.jast.miracastreceiver.ui.CastPlusPlayerActivity
 import top.jast.miracastreceiver.ui.ConnectActivity
-import top.jast.miracastreceiver.util.AppSettings
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,13 +57,17 @@ class CastPlusReceiver(private val context: Context) {
     fun updateDisplayOrientation(): Boolean {
         if (!enabled || client == null) return false
         val (width, height) = castPlusDisplaySize(context)
-        val profile = castPlusVideoProfile(width, height, AppSettings.getCastPlusRotation(context))
+        // Declare the sink's current display orientation (portrait phones must not
+        // advertise a landscape screen); manual rotation is local-only in the player.
+        val orientationRotation = if (context.resources.configuration.orientation ==
+            Configuration.ORIENTATION_PORTRAIT) 90 else 0
+        val profile = castPlusVideoProfile(width, height, orientationRotation)
         if (profile == displayProfile) return true
         val capability = HiSightCapability(profile.screenWidth, profile.screenHeight,
             profile.videoWidth, profile.videoHeight).apply {
             videoFps = 30
             videoBitrate = profile.bitrate
-            setIsSupportRemoteCtrl(false)
+            setIsSupportRemoteCtrl(true)
         }
         if (call { client?.setCapability(capability) } != true) {
             Timber.w("Cast+ display capability update rejected")
@@ -206,6 +212,7 @@ class CastPlusReceiver(private val context: Context) {
             clearSession()
         } else if (closing) { call { client?.disconnectDevice(remote) }; return }
         device = remote; pendingDevice = null
+        Timber.i("Cast+ connected: supportRemoteCtrl=%s", call { client?.getIsSupportRemoteCtrl() })
         val token = UUID.randomUUID().toString()
         gate.begin(token)
         mutableState.value = State(Status.CONNECTING, token, remote.deviceName.orEmpty(),
@@ -231,12 +238,40 @@ class CastPlusReceiver(private val context: Context) {
         if (surface == null) call { device?.let { client?.pause(it) } }
         else playIfReady()
     }
+
+    /** Reports the sink view size to the SDK for touch/remote-control mapping. */
+    fun setSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        runCatching { call { client?.setSinkPlayerParameters(width, height, 0, 0) } }
+    }
     fun setVisible(token: String, visible: Boolean) {
         if (gate.token != token) return
         gate.visible(token, visible)
         if (!visible) call { device?.let { client?.pause(it) } }
         else playIfReady()
     }
+
+    /** Reverse control: forward a touch/motion event to the Cast+ source. */
+    fun sendMotionEvent(event: MotionEvent): Boolean {
+        val c = client ?: return false
+        val ok = call { c.sendMotionEvent(event) } == true
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            Timber.i("Cast+ sendMotionEvent down x=%.0f y=%.0f -> %s (remoteCtrl=%s)",
+                event.x, event.y, ok, call { c.getIsSupportRemoteCtrl() })
+        }
+        return ok
+    }
+
+    /** Reverse control: forward a key event to the Cast+ source. */
+    fun sendKeyEvent(event: KeyEvent): Boolean {
+        val c = client ?: return false
+        val ok = call { c.sendKeyEvent(event) } == true
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            Timber.i("Cast+ sendKeyEvent %d -> %s", event.keyCode, ok)
+        }
+        return ok
+    }
+
     private fun playIfReady() {
         val target = surface?.takeIf { it.isValid } ?: return
         val remote = device ?: return

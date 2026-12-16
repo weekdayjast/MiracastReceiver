@@ -115,4 +115,20 @@ class WfdVideoCapabilitiesTest {
         WfdSessionHandler(ContextWrapper(null), socket, 19000).handleSession()
         assertTrue(socket.replies.toString("UTF-8").startsWith("RTSP/1.0 400 Bad Request"))
     }
+
+    @Test fun r2M3AlsoAdvertisesRequestedCustomResolutionExtensions() {
+        val request = "wfd2_video_formats\r\nwfdx_video_formats\r\nmicrosoft_custom_video_formats\r\n"
+        val socket = WireSocket(getParameters(request))
+        WfdSessionHandler(ContextWrapper(null), socket, 19000) { extended ->
+            assertTrue(extended)
+            WfdCustomVideoMode(1080, 2160, 60, 0x20)
+        }.handleSession()
+        val response = socket.replies.toString("UTF-8")
+        val body = response.substringAfter("\r\n\r\n")
+        assertTrue(body.contains("wfd2_video_formats: 20 01 02 0040 0000000001C0"))
+        assertTrue(body.contains("wfd2_audio_codecs: AAC"))
+        assertTrue(body.contains("wfdx_video_formats: 0040 00 0002 0020"))
+        assertTrue(body.contains("microsoft_custom_video_formats: 0438 0870 003C\r\n"))
+        assertTrue(body.contains("wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000"))
+    }
 }

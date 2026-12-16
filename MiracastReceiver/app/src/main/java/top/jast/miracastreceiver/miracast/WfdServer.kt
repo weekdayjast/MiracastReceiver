@@ -32,7 +32,8 @@ class WfdServer(
     private val port: Int = 7236,
     private val rtpPort: Int = 19000,
     private val subnetProvider: (() -> String?)? = null,
-    private val sessionRunner: ((Socket) -> Unit)? = null
+    private val sessionRunner: ((Socket) -> Unit)? = null,
+    private val uibcEnabled: Boolean = false
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -193,7 +194,7 @@ class WfdServer(
 
         try {
             if (!isRunning) return
-            val handler = WfdSessionHandler(context, socket, sessionRtpPort).apply {
+            val handler = WfdSessionHandler(context, socket, sessionRtpPort, uibcEnabled = uibcEnabled).apply {
                 onSessionEstablished = { onConnectionEstablished?.invoke(it) }
                 playbackSessionId = -1L // Bound server sessions must obtain ownership before opening a player.
                 onStreamStart = { port ->
