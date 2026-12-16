@@ -554,8 +554,16 @@ class CastReceiverService : Service() {
         googleCastReceiver.start()
 
         // 启动 Windows 无线显示器（Miracast/WFD）
+        // Set the P2P device name before createGroup so the group SSID/probe
+        // responses use the app's display name instead of Android_XXXX.
         // Inject after onGroupCreated: createGroup is asynchronous and can overwrite WFD IE.
-        wifiDirectManager.start()
+        val appContext = applicationContext
+        wfdRootExecutor.execute {
+            runCatching {
+                WfdRootHelper.setDeviceName(appContext, DeviceInfoProvider(appContext).getDeviceName())
+            }
+            mainHandler.post { if (!stopping) wifiDirectManager.start() }
+        }
         mainHandler.postDelayed({
             if (!stopping && ReceiverStatus.miracast == ReceiverStatus.Miracast.CHECKING) {
                 ReceiverStatus.miracast = ReceiverStatus.Miracast.SETUP_FAILED
@@ -634,7 +642,7 @@ class CastReceiverService : Service() {
             if (!stopping) {
                 val name = DeviceInfoProvider(appContext).getDeviceName()
                 if (!WfdRootHelper.setDeviceName(appContext, name)) {
-                    Timber.w("WFD: could not sync P2P device name via root")
+                    Timber.w("WFD: could not sync P2P device name")
                 }
             }
         }

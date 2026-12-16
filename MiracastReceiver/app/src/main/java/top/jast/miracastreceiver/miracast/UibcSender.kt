@@ -89,6 +89,10 @@ class UibcSender(private val host: String, private val port: Int) {
     var connected = false
         private set
 
+    /** Invoked once if the source closes the UIBC connection or a write fails. */
+    @Volatile
+    var onDisconnected: (() -> Unit)? = null
+
     fun connect(): Boolean {
         if (connected) return true
         return try {
@@ -104,10 +108,12 @@ class UibcSender(private val host: String, private val port: Int) {
             // The source needs the HID report descriptors before input reports.
             sendHidc(HID_TYPE_KEYBOARD, USAGE_DESCRIPTOR, KEYBOARD_DESCRIPTOR, direct = true)
             sendHidc(HID_TYPE_MOUSE, USAGE_DESCRIPTOR, MOUSE_DESCRIPTOR, direct = true)
+            if (!connected) return false
             startReader(s)
             true
         } catch (e: Exception) {
             Timber.w(e, "UIBC: connect to %s:%d failed", host, port)
+            runCatching { close() }
             false
         }
     }
@@ -130,6 +136,11 @@ class UibcSender(private val host: String, private val port: Int) {
                 }
             } catch (e: Exception) {
                 if (connected) Timber.i("UIBC: reader closed (%s)", e.message)
+            } finally {
+                if (connected) {
+                    Timber.i("UIBC: source closed the connection")
+                    connectionLost()
+                }
             }
         }.apply { isDaemon = true; start() }
     }
@@ -171,6 +182,22 @@ class UibcSender(private val host: String, private val port: Int) {
 
     fun close() {
         connected = false
+        closeTransport()
+    }
+
+    /**
+     * Unexpected EOF, read error or write failure: release the socket and notify
+     * the session so it can clear its sender/bridge references and reconnect on a
+     * later `wfd_uibc_setting: enable`.
+     */
+    private fun connectionLost() {
+        if (!connected) return
+        connected = false
+        closeTransport()
+        onDisconnected?.invoke()
+    }
+
+    private fun closeTransport() {
         synchronized(ioLock) {
             runCatching { output?.close() }
             runCatching { socket?.close() }
@@ -286,10 +313,16 @@ class UibcSender(private val host: String, private val port: Int) {
         if (switched) sendHidc(HID_TYPE_MOUSE, USAGE_DESCRIPTOR, MOUSE_DESCRIPTOR, direct = true)
     }
 
-    private fun sendMouseReport(dx: Int, dy: Int, wheel: Int, direct: Boolean) {
+    private fun sendMouseReport(
+        dx: Int,
+        dy: Int,
+        wheel: Int,
+        direct: Boolean,
+        buttonBits: Int = synchronized(stateLock) { buttons },
+    ) {
         ensureRelativeMode()
         val report = byteArrayOf(
-            buttons.toByte(),
+            buttonBits.toByte(),
             dx.toByte(),
             dy.toByte(),
             wheel.toByte()
@@ -306,8 +339,19 @@ class UibcSender(private val host: String, private val port: Int) {
             else -> 0
         }
         if (bit == 0) return
-        synchronized(stateLock) { buttons = if (down) buttons or bit else buttons and bit.inv() }
-        sendMouseReport(0, 0, 0, direct = false)
+        val buttonBits = synchronized(stateLock) {
+            buttons = if (down) buttons or bit else buttons and bit.inv()
+            buttons
+        }
+        // Keep the touch→mouse descriptor switch and the button report in the
+        // same ordered background queue; never write the socket from the caller.
+        try {
+            mouseWriter.execute {
+                sendMouseReport(0, 0, 0, direct = true, buttonBits = buttonBits)
+            }
+        } catch (_: Exception) {
+            // mouseWriter already shut down after close()
+        }
     }
 
     fun sendWheel(delta: Int) {
@@ -393,15 +437,20 @@ class UibcSender(private val host: String, private val port: Int) {
     }
 
     private fun writeFrame(header: ByteArray, payload: ByteArray) {
+        var failure: Exception? = null
         synchronized(ioLock) {
+            val out = output ?: return
             try {
-                output?.write(header)
-                output?.write(payload)
-                output?.flush()
+                out.write(header)
+                out.write(payload)
+                out.flush()
             } catch (e: Exception) {
-                Timber.w(e, "UIBC: send failed")
-                close()
+                failure = e
             }
+        }
+        failure?.let { e ->
+            Timber.w(e, "UIBC: send failed")
+            connectionLost()
         }
     }
 

@@ -50,7 +50,7 @@ class WfdSessionHandler(
     @Volatile private var idrUnsupported = false
     private var advertisedCustomMode: WfdCustomVideoMode? = null
     private var sourceUibcPort: Int? = null
-    private var uibcSender: UibcSender? = null
+    @Volatile private var uibcSender: UibcSender? = null
 
     var onSessionEstablished: ((sessionId: String) -> Unit)? = null
     var onStreamStart: ((rtpPort: Int) -> Unit)? = null
@@ -280,6 +280,9 @@ class WfdSessionHandler(
                 // R2: native=CEA index 8 (1080p60), H.264, CHP, level 5.1, 12-hex CEA bitmap.
                 append("wfd2_video_formats: 20 01 02 0040 0000000001C0 000000000000 000000000000 00 0000 0000 00 00\r\n")
                 append("wfd2_audio_codecs: $AUDIO_CODECS\r\n")
+                // Windows requests R2 together with the custom-resolution extensions.
+                // Keep advertising them so the existing custom negotiation still works.
+                wfdCustomVideoCapabilityLines(requested, mode).forEach { append(it).append("\r\n") }
             } else {
                 wfdVideoCapabilityLines(requested, mode).forEach { append(it).append("\r\n") }
                 append("wfd_audio_codecs: $AUDIO_CODECS\r\n")
@@ -348,9 +351,28 @@ class WfdSessionHandler(
         }
         val host = socket.inetAddress?.hostAddress ?: return
         val sender = UibcSender(host, port)
+        sender.onDisconnected = {
+            // The source closed UIBC while RTSP is still alive. Clear both refs so
+            // the next M4 enable reconnects instead of reusing a dead sender.
+            if (uibcSender === sender) {
+                uibcSender = null
+                if (UibcBridge.sender === sender) UibcBridge.sender = null
+                Timber.i("WFD: UIBC disconnected; waiting for next enable")
+            }
+        }
         if (sender.connect()) {
+            if (!sender.connected) {
+                if (UibcBridge.sender === sender) UibcBridge.sender = null
+                return
+            }
             uibcSender = sender
             UibcBridge.sender = sender
+            if (!sender.connected) {
+                // The connection may have dropped right after connect().
+                if (uibcSender === sender) uibcSender = null
+                if (UibcBridge.sender === sender) UibcBridge.sender = null
+                return
+            }
             Timber.i("WFD: UIBC HIDC ready (%s:%d)", host, port)
         }
     }

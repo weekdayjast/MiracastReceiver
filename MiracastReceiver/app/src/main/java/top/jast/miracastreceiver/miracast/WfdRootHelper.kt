@@ -132,9 +132,12 @@ object WfdRootHelper {
     /** 该固件是否提供 system 级执行器（com.jmgo.systemapi）。 */
     fun isSystemExecutorAvailable(context: Context): Boolean = SystemExecClient.isInstalled(context)
 
-    /** Rename the native P2P device after this service has already enabled WFD via root. */
+    /** Rename the native P2P device while WFD is advertised. */
     fun setDeviceName(context: Context, displayName: String): Boolean {
         val name = P2pDeviceName.fromDisplayName(displayName) ?: return false
+        val frameworkOk = setDeviceNameViaFramework(context, name)
+        if (frameworkOk) return true
+        if (!isRootAvailable()) return false
         val binary = File(context.applicationInfo.nativeLibraryDir, BINARY_NAME)
         if (!binary.exists()) return false
         val socket = CTRL_SOCKET_PATHS.firstOrNull { runAsRoot("ls $it") } ?: return false
@@ -146,6 +149,29 @@ object WfdRootHelper {
         }
         Timber.i("WFD: P2P device name command sent")
         return true
+    }
+
+    /**
+     * No-root path: run [WfdSystemMain] as uid 1000 to call
+     * `WifiP2pManager.setDeviceName()`. The name is base64-packed so spaces and
+     * non-ASCII characters survive the vendor executor's argument splitting.
+     */
+    private fun setDeviceNameViaFramework(context: Context, name: String): Boolean {
+        if (!isSystemExecutorAvailable(context)) return false
+        val apk = context.applicationInfo?.sourceDir ?: return false
+        val encoded = android.util.Base64.encodeToString(
+            name.toByteArray(Charsets.UTF_8),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP
+        )
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
+        val cmd = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+            "top.jast.miracastreceiver.miracast.WfdSystemMain name $token $encoded"
+        SystemExecClient.exec(context, cmd, 20_000)
+        val value = readSystemProperty(resultProp)
+        val ok = value == "success"
+        Timber.i("WFD: framework setDeviceName %s (result=%s)", if (ok) "ok" else "failed", value)
+        return ok
     }
 
     /** 撤销 WFD 广播（关闭投屏接收/退出应用时调用），走与启用相同的路径。 */

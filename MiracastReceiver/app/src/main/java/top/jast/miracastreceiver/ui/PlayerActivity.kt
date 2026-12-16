@@ -218,6 +218,11 @@ class PlayerActivity : AppCompatActivity() {
     private var isMiracastSession = false
     private var isAirPlayMirrorSession = false
     private var isPlayerVisible = false
+    private var decorDefaultPointerIcon: android.view.PointerIcon? = null
+    private var contentDefaultPointerIcon: android.view.PointerIcon? = null
+    private val uibcBridgeListener: (top.jast.miracastreceiver.miracast.UibcSender?) -> Unit = {
+        runOnUiThread { updatePointerVisibility() }
+    }
     private var screenOnSessionActive = false
     private var mirrorAspectJob: Job? = null
     private lateinit var btnRotateOverlay: ImageButton
@@ -339,20 +344,20 @@ class PlayerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         autoRotateToFit = top.jast.miracastreceiver.util.AppSettings.isAutoRotateToFit(this)
         setContentView(R.layout.activity_player)
-        // UIBC 反向控制时隐藏投影仪本地鼠标指针，避免与 Windows 指针重叠。
+        // Remember the normal pointer icon; it is replaced with TYPE_NULL only while
+        // the current Miracast session has a connected UIBC sender.
         runCatching {
-            val nullIcon = android.view.PointerIcon.getSystemIcon(
-                this, android.view.PointerIcon.TYPE_NULL
-            )
-            window?.decorView?.pointerIcon = nullIcon
-            findViewById<View>(android.R.id.content)?.pointerIcon = nullIcon
+            decorDefaultPointerIcon = window?.decorView?.pointerIcon
+            contentDefaultPointerIcon = findViewById<View>(android.R.id.content)?.pointerIcon
         }
+        top.jast.miracastreceiver.miracast.UibcBridge.onSenderChanged = uibcBridgeListener
 
         initViews()
         statsHandler.removeCallbacks(statsRunnable)
         statsHandler.postDelayed(statsRunnable, 1000)
         initPlayer()
         handleIntent(intent)
+        updatePointerVisibility()
         val airPlaySubtitles = findViewById<SubtitleView>(R.id.airplay_subtitles)
         airPlaySubtitles.setUserDefaultStyle()
         airPlaySubtitles.setUserDefaultTextSize()
@@ -372,6 +377,7 @@ class PlayerActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+        updatePointerVisibility()
     }
 
     private fun initViews() {
@@ -829,12 +835,14 @@ class PlayerActivity : AppCompatActivity() {
         if (intent?.getStringExtra(EXTRA_SOURCE_TYPE) == "MIRACAST") {
             manualRotationDegrees = top.jast.miracastreceiver.util.AppSettings.getMiracastManualRotation(this)
             startMiracastPlayback(intent.getIntExtra(EXTRA_RTP_PORT, 0), intent.getStringExtra(EXTRA_SESSION_ID))
+            updatePointerVisibility()
             return
         }
 
         if (intent?.getBooleanExtra(EXTRA_IS_AIRPLAY_MIRROR, false) == true) {
             manualRotationDegrees = top.jast.miracastreceiver.util.AppSettings.getAirPlayManualRotation(this)
             startAirPlayMirrorPlayback()
+            updatePointerVisibility()
             return
         }
 
@@ -852,6 +860,7 @@ class PlayerActivity : AppCompatActivity() {
         if (playlist.isNotEmpty()) {
             playCurrent()
         }
+        updatePointerVisibility()
     }
 
     private fun playCurrent() {
@@ -1593,6 +1602,31 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun isMirrorSession() = isAirPlayMirrorSession || isMiracastSession
 
+    /**
+     * Hide the local pointer only for a foreground Miracast session whose UIBC
+     * connection is actually active. AirPlay/DLNA/Miracast-without-UIBC keep the
+     * normal cursor, and disabling/disconnecting UIBC restores it.
+     */
+    private fun updatePointerVisibility() {
+        if (isDestroyed) return
+        val hide = isMiracastSession && isPlayerVisible &&
+            top.jast.miracastreceiver.miracast.UibcBridge.sender?.connected == true
+        runCatching {
+            val decor = window?.decorView
+            val content = findViewById<View>(android.R.id.content)
+            if (hide) {
+                val nullIcon = android.view.PointerIcon.getSystemIcon(
+                    this, android.view.PointerIcon.TYPE_NULL
+                )
+                decor?.pointerIcon = nullIcon
+                content?.pointerIcon = nullIcon
+            } else {
+                decor?.pointerIcon = decorDefaultPointerIcon
+                content?.pointerIcon = contentDefaultPointerIcon
+            }
+        }
+    }
+
     private fun activeMirrorCrop(): RectF =
         if (isMirrorSession() && (autoRotateToFit || manualRotationDegrees != 0)) mirrorContent else RectF(0f, 0f, 1f, 1f)
 
@@ -1779,6 +1813,7 @@ class PlayerActivity : AppCompatActivity() {
         super.onStart()
         if (playbackSessionId != -1L && !PlaybackSessions.isCurrent(playbackSessionId)) return
         isPlayerVisible = true
+        updatePointerVisibility()
         if (isCurrentImage()) startImageSlideShow() else {
             if (castToken == null) player?.play()
             startProgressUpdates()
@@ -1789,6 +1824,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onStop() {
         isPlayerVisible = false
+        updatePointerVisibility()
         updateScreenOn()
         super.onStop()
         if (isCurrentImage()) stopImageSlideShow() else player?.pause()
@@ -1900,6 +1936,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (top.jast.miracastreceiver.miracast.UibcBridge.onSenderChanged === uibcBridgeListener) {
+            top.jast.miracastreceiver.miracast.UibcBridge.onSenderChanged = null
+        }
+        isPlayerVisible = false
+        updatePointerVisibility()
         if (isFinishing && playbackSessionId != -1L) PlaybackSessions.end(playbackSessionId)
         statsHandler.removeCallbacks(statsRunnable)
         surfacePublisherStopped = true

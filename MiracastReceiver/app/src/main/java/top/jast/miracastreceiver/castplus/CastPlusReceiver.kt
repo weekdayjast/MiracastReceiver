@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,7 +16,6 @@ import com.huawei.castpluskit.*
 import top.jast.miracastreceiver.discovery.DeviceInfoProvider
 import top.jast.miracastreceiver.ui.CastPlusPlayerActivity
 import top.jast.miracastreceiver.ui.ConnectActivity
-import top.jast.miracastreceiver.util.AppSettings
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,7 +57,11 @@ class CastPlusReceiver(private val context: Context) {
     fun updateDisplayOrientation(): Boolean {
         if (!enabled || client == null) return false
         val (width, height) = castPlusDisplaySize(context)
-        val profile = castPlusVideoProfile(width, height, AppSettings.getCastPlusRotation(context))
+        // Declare the sink's current display orientation (portrait phones must not
+        // advertise a landscape screen); manual rotation is local-only in the player.
+        val orientationRotation = if (context.resources.configuration.orientation ==
+            Configuration.ORIENTATION_PORTRAIT) 90 else 0
+        val profile = castPlusVideoProfile(width, height, orientationRotation)
         if (profile == displayProfile) return true
         val capability = HiSightCapability(profile.screenWidth, profile.screenHeight,
             profile.videoWidth, profile.videoHeight).apply {
@@ -233,6 +237,12 @@ class CastPlusReceiver(private val context: Context) {
         gate.surface(token, surface != null)
         if (surface == null) call { device?.let { client?.pause(it) } }
         else playIfReady()
+    }
+
+    /** Reports the sink view size to the SDK for touch/remote-control mapping. */
+    fun setSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        runCatching { call { client?.setSinkPlayerParameters(width, height, 0, 0) } }
     }
     fun setVisible(token: String, visible: Boolean) {
         if (gate.token != token) return

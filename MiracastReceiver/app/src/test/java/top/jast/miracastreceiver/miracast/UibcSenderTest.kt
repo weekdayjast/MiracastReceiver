@@ -111,4 +111,47 @@ class UibcSenderTest {
         assertEquals(0, relativeReport.usage)
         assertEquals("relative mouse report is 4 bytes", 4, relativeReport.value.size)
     }
+
+    @Test
+    fun touchThenMouseButtonSwitchesDescriptorAndReportsInOrder() {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        resources += server
+        val sender = UibcSender("127.0.0.1", server.localPort)
+        resources += AutoCloseable { sender.close() }
+
+        var accepted: Socket? = null
+        val acceptThread = Thread { accepted = server.accept() }.apply {
+            isDaemon = true
+            start()
+        }
+        assertTrue(sender.connect())
+        acceptThread.join(3_000)
+        val socket = requireNotNull(accepted)
+        socket.soTimeout = 3_000
+        resources += socket
+        val input = DataInputStream(socket.getInputStream())
+
+        readFrame(input) // keyboard descriptor
+        val mouseRelative = readFrame(input)
+
+        sender.sendTouch(10_000, 20_000, true)
+        readFrame(input) // absolute descriptor
+        assertEquals(6, readFrame(input).value.size)
+
+        // No pointer move: press and release a mouse button directly after touch.
+        // The descriptor switch and both reports must arrive in the same order.
+        sender.sendMouseButton(android.view.MotionEvent.BUTTON_PRIMARY, true)
+        sender.sendMouseButton(android.view.MotionEvent.BUTTON_PRIMARY, false)
+        val restored = readFrame(input)
+        assertTrue(
+            "button after touch must restore the relative descriptor",
+            mouseRelative.value.contentEquals(restored.value),
+        )
+        val down = readFrame(input)
+        val up = readFrame(input)
+        assertEquals(0, down.usage)
+        assertEquals(4, down.value.size)
+        assertEquals(1, down.value[0].toInt() and 0xff)
+        assertEquals(0, up.value[0].toInt() and 0xff)
+    }
 }

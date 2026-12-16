@@ -223,4 +223,35 @@ class WfdSessionHandlerUibcTest {
             fixture.close()
         }
     }
+
+    @Test
+    fun sourceClosedUibcAllowsEnableAgainOnSameRtspSession() {
+        val uibcServer = track(ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")))
+        uibcServer.soTimeout = 3_000
+        val fixture = startHandler(uibcEnabled = true)
+        try {
+            sendSetParameter(fixture, 1, uibcBody(uibcServer.localPort, "enable"))
+            assertTrue(readResponse(fixture).contains("200 OK"))
+            val first = track(uibcServer.accept())
+            await { UibcBridge.sender != null }
+
+            // The source closes UIBC while the RTSP session stays open.
+            first.close()
+            await { UibcBridge.sender == null }
+            assertNull("reader EOF must clear the bridge", UibcBridge.sender)
+
+            sendSetParameter(fixture, 2, uibcBody(uibcServer.localPort, "enable"))
+            assertTrue(readResponse(fixture).contains("200 OK"))
+            val second = track(uibcServer.accept())
+            await { UibcBridge.sender != null }
+            assertNotNull("a second enable must reconnect UIBC", UibcBridge.sender)
+
+            sendSetParameter(fixture, 3, uibcBody(uibcServer.localPort, "disable"))
+            assertTrue(readResponse(fixture).contains("200 OK"))
+            await { UibcBridge.sender == null }
+            assertTrue(readToEof(second))
+        } finally {
+            fixture.close()
+        }
+    }
 }

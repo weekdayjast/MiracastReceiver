@@ -2,8 +2,16 @@ package top.jast.miracastreceiver.miracast
 
 /** 当前 WFD 会话的 UIBC 发送端；由 WfdSessionHandler 设置，播放页读取。 */
 object UibcBridge {
+    /** Notified whenever the active sender changes (connect, disable, disconnect). */
+    @Volatile
+    var onSenderChanged: ((UibcSender?) -> Unit)? = null
+
     @Volatile
     var sender: UibcSender? = null
+        set(value) {
+            field = value
+            onSenderChanged?.invoke(value)
+        }
 
     fun key(androidKeyCode: Int, down: Boolean) {
         sender?.sendKey(androidKeyCode, down)
