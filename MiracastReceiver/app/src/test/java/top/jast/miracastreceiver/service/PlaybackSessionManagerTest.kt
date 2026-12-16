@@ -5,6 +5,38 @@ import org.junit.Test
 import top.jast.miracastreceiver.service.PlaybackSessionManager.Source
 
 class PlaybackSessionManagerTest {
+    @Test fun consecutivePhotosReusePlayerButRejectStaleSessionCallbacks() {
+        val manager = PlaybackSessionManager()
+        var stops = 0
+        var released = 0
+        val first = manager.begin(Source.DLNA, PlaybackSessionManager.DLNA_PHOTOS) {
+            fail("Old media must not be released against the new URI")
+        }
+        manager.bind(first) { stops++ }
+        val next = manager.begin(Source.DLNA, PlaybackSessionManager.DLNA_PHOTOS) { released++ }
+        assertNotEquals(first.id, next.id)
+        manager.end(first)
+        assertEquals(next, manager.active)
+        assertEquals(0, stops)
+        assertFalse(manager.bind(first) { fail("Stale bind") })
+        manager.stop()
+        assertEquals(1, stops)
+        assertEquals(1, released)
+    }
+
+    @Test fun leavingPhotosStopsPlayerAndOnlyReleasesLatestPhoto() {
+        for (source in Source.values()) {
+            val manager = PlaybackSessionManager()
+            var stopped = 0
+            val photo = manager.begin(Source.DLNA, PlaybackSessionManager.DLNA_PHOTOS) {}
+            manager.bind(photo) { stopped++ }
+            val next = manager.begin(Source.DLNA, PlaybackSessionManager.DLNA_PHOTOS) { stopped++ }
+            manager.bind(next) { stopped++ }
+            manager.begin(source) {}
+            assertEquals(2, stopped)
+        }
+    }
+
     @Test fun anotherMiracastSenderStopsOldTransportBeforeGainingOwnership() {
         val manager = PlaybackSessionManager()
         val events = mutableListOf<String>()

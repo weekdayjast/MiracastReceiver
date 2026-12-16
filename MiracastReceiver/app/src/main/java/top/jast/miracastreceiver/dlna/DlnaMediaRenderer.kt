@@ -3,6 +3,13 @@ package top.jast.miracastreceiver.dlna
 import timber.log.Timber
 import java.util.regex.Pattern
 
+internal fun isImageUri(uri: String): Boolean {
+    val clean = uri.substringBefore('?').lowercase()
+    return clean.endsWith(".jpg") || clean.endsWith(".jpeg") || clean.endsWith(".png") ||
+        clean.endsWith(".gif") || clean.endsWith(".webp") || clean.endsWith(".bmp") ||
+        clean.startsWith("content://") && clean.contains("image")
+}
+
 /**
  * DLNA 媒体渲染器状态管理
  */
@@ -141,7 +148,8 @@ class DlnaMediaRenderer {
 
     @Synchronized
     fun onPlayerPosition(sessionId: Long, position: Long, duration: Long, isPlaying: Boolean) {
-        if (sessionId != mediaSessionId || state.uri.isBlank()) return
+        // Photos use ImageView. The idle video player must not undo Play or Stop.
+        if (sessionId != mediaSessionId || state.uri.isBlank() || isImageUri(state.uri)) return
         updatePosition(position, duration)
         if (isPlaying) setPlaying() else setPaused()
     }

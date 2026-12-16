@@ -5,6 +5,7 @@ import top.jast.miracastreceiver.util.applyVideoTextureTransform
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import top.jast.miracastreceiver.dlna.isImageUri
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -64,6 +65,9 @@ import top.jast.miracastreceiver.cast.CastPlayerBridge
 import top.jast.miracastreceiver.airplay.StreamStats
 import top.jast.miracastreceiver.miracast.RtpReceiver
 import top.jast.miracastreceiver.util.AppSettings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -213,6 +217,8 @@ class PlayerActivity : AppCompatActivity() {
     private var playlistTitles: List<String> = emptyList()
     private var currentIndex: Int = 0
     private var slideJob: Job? = null
+    private var imageLoadJob: Job? = null
+    private val imageDecodeLock = Mutex()
     private var progressUpdateJob: Job? = null
     private var qualityHeight: Int = QUALITY_AUTO
     private var isMiracastSession = false
@@ -864,6 +870,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun playCurrent() {
+        imageLoadJob?.cancel()
+        slideJob?.cancel()
         mediaUri = playlist.getOrNull(currentIndex)
         mediaTitle = playlistTitles.getOrNull(currentIndex) ?: getString(R.string.title_dlna_indexed, currentIndex + 1, playlist.size)
         tvTitle.text = mediaTitle
@@ -1170,13 +1178,20 @@ class PlayerActivity : AppCompatActivity() {
         applyRotation()
         showRotateButton(focus = false)
 
-        lifecycleScope.launch {
+        imageLoadJob = lifecycleScope.launch {
             try {
-                val bitmap = withContext(Dispatchers.IO) {
-                    if (uri.startsWith("http://") || uri.startsWith("https://")) {
-                        URL(uri).openStream().use { BitmapFactory.decodeStream(it) }
-                    } else {
-                        contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
+                // BitmapFactory is blocking. Cancel queued loads and never decode
+                // multiple full-resolution photos in parallel on low-memory TVs.
+                val bitmap = imageDecodeLock.withLock {
+                    withContext(Dispatchers.IO) {
+                        if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                            URL(uri).openConnection().apply {
+                                connectTimeout = 5_000
+                                readTimeout = 10_000
+                            }.getInputStream().use { BitmapFactory.decodeStream(it) }
+                        } else {
+                            contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
+                        }
                     }
                 }
                 updateBufferingState(false)
@@ -1188,6 +1203,8 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     throw IllegalArgumentException(getString(R.string.error_image_decode))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 screenOnSessionActive = false
                 updateScreenOn()
@@ -1232,13 +1249,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun isCurrentImage(): Boolean = mediaUri?.let { isImageUri(it) } == true
-
-    private fun isImageUri(uri: String): Boolean {
-        val clean = uri.substringBefore('?').lowercase()
-        return clean.endsWith(".jpg") || clean.endsWith(".jpeg") || clean.endsWith(".png") ||
-            clean.endsWith(".gif") || clean.endsWith(".webp") || clean.endsWith(".bmp") ||
-            clean.startsWith("content://") && clean.contains("image")
-    }
 
     private fun updateBufferingState(isBuffering: Boolean) {
         progressBar.visibility = if (isBuffering) View.VISIBLE else View.GONE
@@ -1848,6 +1858,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun stopPlayback(endCastSession: Boolean = false, releaseDlnaMedia: Boolean = false) {
         screenOnSessionActive = false
+        imageLoadJob?.cancel()
         stopImageSlideShow()
         stopProgressUpdates()
         mirrorAspectJob?.cancel()

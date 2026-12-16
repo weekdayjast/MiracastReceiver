@@ -2,6 +2,10 @@ package top.jast.miracastreceiver.service
 
 /** Single owner of both picture and sound. Calls are serialized by the main thread adapter. */
 class PlaybackSessionManager {
+    companion object {
+        const val DLNA_PHOTOS = "dlna-photos"
+    }
+
     enum class Source { AIRPLAY, DLNA, MIRACAST, CAST_PLUS, CAST }
     data class Session(val id: Long, val source: Source)
     private var sequence = 0L
@@ -14,6 +18,13 @@ class PlaybackSessionManager {
     fun begin(source: Source, transportId: String? = null, stop: () -> Unit): Session {
         val previous = active
         val previousTransportId = this.transportId
+        // Keep the singleTop player alive between photos, but invalidate commands
+        // and completion callbacks belonging to the previous URI.
+        if (source == Source.DLNA && previous?.source == source &&
+            transportId == DLNA_PHOTOS && previousTransportId == transportId) {
+            stopTransport = stop
+            return Session(++sequence, source).also { active = it }
+        }
         val transport = stopTransport
         val player = stopPlayer
         // Revoke ownership before teardown: synchronous callbacks from the old

@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import top.jast.miracastreceiver.dlna.isImageUri
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -343,7 +344,8 @@ class CastReceiverService : Service() {
             val mediaSession = dlnaRenderer.getMediaSessionId()
             mainHandler.post {
                 if (stopping || mediaSession != dlnaRenderer.getMediaSessionId()) return@post
-                val session = PlaybackSessions.begin(this, Source.DLNA) {
+                val transport = if (isImageUri(uri)) PlaybackSessionManager.DLNA_PHOTOS else null
+                val session = PlaybackSessions.begin(this, Source.DLNA, transport) {
                     dlnaRenderer.onPlayerStopped(mediaSession, releaseMedia = true)
                     upnpHttpServer.notifyAvTransportChanged()
                 } ?: return@post
@@ -376,7 +378,19 @@ class CastReceiverService : Service() {
             val intent = Intent(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_STOP).apply {
                 setPackage(packageName)
             }
-            sendDlnaCommand(intent)
+            // Gallery senders often send Stop immediately before the next URI.
+            // The renderer already reports STOPPED. Defer only dismissing the photo.
+            if (isImageUri(dlnaRenderer.getState().uri)) {
+                val mediaSession = dlnaRenderer.getMediaSessionId()
+                mainHandler.postDelayed({
+                    if (!stopping && mediaSession == dlnaRenderer.getMediaSessionId() &&
+                        dlnaRenderer.getState().transportState == DlnaMediaRenderer.TransportState.STOPPED) {
+                        sendDlnaCommand(intent)
+                    }
+                }, 500L)
+            } else {
+                sendDlnaCommand(intent)
+            }
         }
 
         dlnaRenderer.onSeek = { position ->
@@ -650,6 +664,14 @@ class CastReceiverService : Service() {
 
     /** 用户从最近任务里划掉应用时也要断开投屏，否则发送端会以为连接还在。 */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Android can prune an older player task while a newer one is on screen.
+        val tasks = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        if (runCatching { tasks.appTasks.any {
+                it.taskInfo.topActivity?.className == top.jast.miracastreceiver.ui.PlayerActivity::class.java.name
+            } }.getOrDefault(false)) {
+            Timber.i("Ignoring removed task while a player task is still active")
+            return
+        }
         Timber.i("Task removed, tearing down cast sessions")
         if (initialized) shutdownMiracast()
         super.onTaskRemoved(rootIntent)

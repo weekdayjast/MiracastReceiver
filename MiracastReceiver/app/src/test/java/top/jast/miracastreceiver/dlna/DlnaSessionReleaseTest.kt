@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DlnaSessionReleaseTest {
+    @Test fun idleVideoPlayerCannotOverridePhotoPlayOrStop() {
+        val renderer = DlnaMediaRenderer()
+        renderer.setAVTransportURI("http://sender/IMG.JPG?size=full", "")
+        val photo = renderer.getMediaSessionId()
+        renderer.play()
+        renderer.onPlayerPosition(photo, 0, 0, false)
+        assertEquals(DlnaMediaRenderer.TransportState.PLAYING, renderer.getState().transportState)
+        renderer.stop()
+        renderer.onPlayerPosition(photo, 0, 0, false)
+        assertEquals(DlnaMediaRenderer.TransportState.STOPPED, renderer.getState().transportState)
+    }
+
     @Test fun replacedSessionRemainsStoppedAndCannotBeRevivedByLateControls() {
         val renderer = DlnaMediaRenderer()
         renderer.setAVTransportURI("http://sender/video.mp4", "old metadata")
