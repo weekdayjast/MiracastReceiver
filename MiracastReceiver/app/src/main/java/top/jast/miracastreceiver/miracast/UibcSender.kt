@@ -128,9 +128,10 @@ class UibcSender(private val host: String, private val port: Int) {
                     val version = header[0].toInt() and 0xff
                     val type = header[1].toInt() and 0xff
                     val length = ((header[2].toInt() and 0xff) shl 8) or (header[3].toInt() and 0xff)
-                    if (length > 2048) break
-                    val payload = ByteArray(length)
-                    if (length > 0 && !readFully(input, payload, length)) break
+                    // The wire length includes the header already consumed above.
+                    if (length !in header.size..2048) break
+                    val payload = ByteArray(length - header.size)
+                    if (payload.isNotEmpty() && !readFully(input, payload, payload.size)) break
                     Timber.i("UIBC: rx v=%d type=%d len=%d hex=%s", version, type, length, payload.toHex())
                     handleIncoming(type, payload)
                 }

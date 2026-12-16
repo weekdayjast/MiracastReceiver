@@ -46,6 +46,42 @@ class UibcSenderTest {
     }
 
     @Test
+    fun descriptorRequestDoesNotWaitForNextHeader() {
+        checkDescriptorReplies(1)
+    }
+
+    @Test
+    fun consecutiveDescriptorRequestsStayAligned() {
+        checkDescriptorReplies(2)
+    }
+
+    private fun checkDescriptorReplies(count: Int) {
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        resources += server
+        val sender = UibcSender("127.0.0.1", server.localPort)
+        resources += AutoCloseable { sender.close() }
+        assertTrue(sender.connect())
+        val socket = server.accept()
+        resources += socket
+        socket.soTimeout = 3_000
+        val input = DataInputStream(socket.getInputStream())
+        readFrame(input) // initial keyboard descriptor
+        val mouse = readFrame(input)
+
+        // 4-byte UIBC header followed by a 5-byte USB mouse descriptor request.
+        val request = byteArrayOf(0, 1, 0, 9, 1, 1, 2, 0, 0)
+        val output = socket.getOutputStream()
+        repeat(count) { output.write(request) }
+        output.flush()
+        repeat(count) {
+            val reply = readFrame(input)
+            assertEquals(1, reply.hidType)
+            assertEquals(1, reply.usage)
+            assertTrue(mouse.value.contentEquals(reply.value))
+        }
+    }
+
+    @Test
     fun connectToClosedPortReturnsFalse() {
         val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val port = server.localPort
