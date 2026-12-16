@@ -45,12 +45,15 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -203,6 +206,7 @@ class PlayerActivity : AppCompatActivity() {
     private var castStoppedBySender = false
     private var trackSelector: DefaultTrackSelector? = null
     private var usingSoftwareAvc = false
+    private var usingDlnaDataSource = false
     private var mediaUri: String? = null
     private var mediaTitle: String? = null
     private var playlist: List<String> = emptyList()
@@ -456,7 +460,15 @@ class PlayerActivity : AppCompatActivity() {
                 if (mimeType == MimeTypes.VIDEO_H264) codecs.filter { it.softwareOnly } else codecs
             }
         }
+        usingDlnaDataSource = intent.getStringExtra(EXTRA_SOURCE_TYPE) == "DLNA"
         player = ExoPlayer.Builder(this, renderersFactory)
+            .apply {
+                if (usingDlnaDataSource) {
+                    // DLNA HLS segments may redirect from HTTP to an HTTPS CDN.
+                    val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+                    setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(this@PlayerActivity, http)))
+                }
+            }
             .setTrackSelector(trackSelector!!)
             .setLoadControl(loadControl)
             .build()
@@ -1016,7 +1028,9 @@ class PlayerActivity : AppCompatActivity() {
         applyRotation()
 
         try {
-            if (usingSoftwareAvc) {
+            // The same activity can receive a new intent from another cast protocol.
+            val isDlna = intent.getStringExtra(EXTRA_SOURCE_TYPE) == "DLNA"
+            if (usingSoftwareAvc || usingDlnaDataSource != isDlna) {
                 initPlayer()
                 applyRotation()
             }
