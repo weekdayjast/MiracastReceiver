@@ -25,8 +25,8 @@ android {
             ?: "top.jast.miracastreceiver"
         minSdk = 21
         targetSdk = 36
-        versionCode = 29
-        versionName = "1.2.20"
+        versionCode = 30
+        versionName = "1.2.21"
         buildConfigField("boolean", "USE_UXPLAY", useUxPlay.toString())
         buildConfigField("boolean", "UIBC_ENABLED", uibcEnabled.toString())
         if (useUxPlay) minSdk = 23
