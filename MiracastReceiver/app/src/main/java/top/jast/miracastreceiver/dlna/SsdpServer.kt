@@ -115,11 +115,12 @@ class SsdpServer(
         }
     }
 
-    private fun extractSearchTarget(message: String): String? {
-        val lines = message.split("\r\n")
-        for (line in lines) {
+    internal fun extractSearchTarget(message: String): String? {
+        // MoonTV mixes LF header separators with a CRLF terminator.
+        for (line in message.lineSequence()) {
+            if (line.isBlank()) break
             if (line.startsWith("ST:", ignoreCase = true)) {
-                return line.substring(3).trim()
+                return line.substring(3).trim().ifEmpty { null }
             }
         }
         return null
