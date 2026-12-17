@@ -59,9 +59,8 @@ class CastReceiverService : Service() {
         private const val ACTION_UPDATE_POSITION = "top.jast.miracastreceiver.ACTION_UPDATE_POSITION"
         private const val ACTION_PLAYBACK_STOPPED = "top.jast.miracastreceiver.ACTION_PLAYBACK_STOPPED"
 
-        /** 开机后等网络就绪的轮询间隔与最长等待时间。 */
+        /** 局域网接收器等待 IP 的轮询间隔。 */
         private const val NETWORK_RETRY_INTERVAL_MS = 5_000L
-        private const val NETWORK_MAX_WAIT_MS = 5 * 60_000L
         // Serialize root commands and cleanup without blocking the service/UI thread.
         private val wfdRootExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
@@ -75,8 +74,9 @@ class CastReceiverService : Service() {
     private lateinit var upnpHttpServer: UpnpHttpServer
     private lateinit var wfdServer: WfdServer
     private lateinit var wifiDirectManager: WifiDirectManager
-    /** startAllServices() 已执行；防止重复 onStartCommand 再建一套接收器。 */
+    /** 局域网接收器已启动；防止重复 onStartCommand 再建一套接收器。 */
     private var servicesStarted = false
+    private var miracastStarted = false
     private lateinit var deviceUuid: String
     private var airPlayPlayerStarted = false
     private var airPlaySession: PlaybackSessionManager.Session? = null
@@ -85,7 +85,6 @@ class CastReceiverService : Service() {
     private var initialized = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var networkWaitRunnable: Runnable? = null
-    private var networkWaitElapsedMs = 0L
     @Volatile private var stopping = false
     private var rootAdvertisingActive = false
     private var rootAdvertisingPending = false
@@ -94,6 +93,10 @@ class CastReceiverService : Service() {
     private var p2pGroupReady = false
     private var airPlayLandscapeResolution = 1920 to 1080
     private val nameListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == AppSettings.KEY_RECEIVER_NAME && miracastStarted && !stopping) {
+            wifiDirectManager.updateDeviceName(DeviceInfoProvider(this).getDeviceName())
+            syncRootDeviceName()
+        }
         if (key == AppSettings.KEY_RECEIVER_NAME && initialized && !stopping) {
             val name = DeviceInfoProvider(this).getDeviceName()
             airPlayReceiver.updateDisplayName(name)
@@ -101,8 +104,6 @@ class CastReceiverService : Service() {
             ssdpServer.refreshAdvertisement()
             googleCastReceiver.updateDisplayName(name)
             castPlusReceiver.updateDisplayName(name)
-            wifiDirectManager.updateDeviceName(name)
-            syncRootDeviceName()
         }
         if (key == AppSettings.KEY_AIRPLAY_PORTRAIT_DISPLAY && initialized && !stopping) {
             val (width, height) = orientMirrorResolution(airPlayLandscapeResolution.first,
@@ -113,6 +114,8 @@ class CastReceiverService : Service() {
 
     private val playerStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            // Miracast can be playing before any LAN receiver has been initialized.
+            if (!initialized && intent?.action != "top.jast.miracastreceiver.DISCONNECT_SENDER") return
             when (intent?.action) {
                 CastPlayerBridge.ACTION_STATE -> castPlayerBridge.onState(intent)
                 "top.jast.miracastreceiver.DISCONNECT_SENDER" -> {
@@ -149,6 +152,7 @@ class CastReceiverService : Service() {
         ReceiverStatus.miracast = ReceiverStatus.Miracast.CHECKING
         super.onCreate()
         AppSettings.observe(this, nameListener)
+        registerPlayerStateReceiver()
         Timber.i("CastReceiverService created")
         createNotificationChannel()
         // startForeground 放在 onStartCommand 里：前台服务类型要看这次是不是开机拉起的
@@ -156,7 +160,7 @@ class CastReceiverService : Service() {
     }
 
     /**
-     * 真正的初始化。开机启动时网络还没就绪，DLNA/SSDP 需要本机 IP 才能正确绑定，
+     * 局域网接收器初始化。开机启动时网络还没就绪，DLNA/SSDP 需要本机 IP 才能正确绑定，
      * 所以推迟到 [startWhenNetworkReady] 拿到 IP 之后再做，且只做一次。
      */
     private fun initReceivers() {
@@ -223,14 +227,14 @@ class CastReceiverService : Service() {
             onSenderNameChanged = { sender -> Timber.i("AirPlay sender: $sender") }
         )
 
-        // 初始化 Windows 无线显示器（Miracast/WFD）服务器
-        initWfdServer()
-
         // 初始化 DLNA/UPnP 服务
         initDlnaServices()
         castPlayerBridge = CastPlayerBridge(this)
         googleCastReceiver = GoogleCastReceiver(this, deviceName, deviceUuid, castPlayerBridge.session)
         castPlusReceiver = top.jast.miracastreceiver.castplus.CastPlusReceiver(this)
+    }
+
+    private fun registerPlayerStateReceiver() {
         val playerStateFilter = IntentFilter().apply {
             addAction(CastPlayerBridge.ACTION_STATE)
             addAction("top.jast.miracastreceiver.DISCONNECT_SENDER")
@@ -487,6 +491,7 @@ class CastReceiverService : Service() {
         Timber.i("CastReceiverService started (fromBoot=$fromBoot)")
 
         startForegroundCompat(fromBoot)
+        startMiracast()
         startWhenNetworkReady()
 
         return START_STICKY
@@ -510,52 +515,42 @@ class CastReceiverService : Service() {
     }
 
     /**
-     * 等到拿得到局域网 IP 再启动各路接收器。
+     * 等到拿得到局域网 IP 再启动 AirPlay/DLNA/Google Cast 等局域网接收器。
+     * Miracast 已独立启动，不受此处的 IP 等待影响。
      *
      * 开机自启时 Wi-Fi 往往还在连，这时候启动 SSDP/mDNS 会绑到错误的地址，
-     * 结果就是服务活着但手机搜不到设备。这里每 5 秒看一次，最多等 5 分钟。
+     * 结果就是服务活着但手机搜不到设备。这里每 5 秒看一次，直到 IP 就绪或服务停止。
      */
     private fun startWhenNetworkReady() {
+        if (stopping) return
         networkWaitRunnable?.let { mainHandler.removeCallbacks(it) }
         networkWaitRunnable = null
 
         // 服务已在运行时再次 onStartCommand（例如首次授予 Wi-Fi Direct 权限后界面重启服务）：
-        // 只重试 Wi-Fi Direct。重新 initReceivers + startAllServices 会再建一套 AirPlay/DLNA
+        // Wi-Fi Direct 已在 startMiracast 中重试。重新初始化会再建一套 AirPlay/DLNA
         // 接收器，新的绑不上 7000 端口，旧的却还在接连接 —— 视频投送的事件通道就落到了
         // 失效的那一套上，iPhone 收不到播放状态。
         if (servicesStarted) {
-            Timber.i("Cast services already running — only retrying Wi-Fi Direct")
-            runCatching { wifiDirectManager.start() }
             updateCastPlus()
             return
         }
 
         if (NetworkUtils.getLocalIpAddress(this) != null) {
-            networkWaitElapsedMs = 0L
             initReceivers()
-            startAllServices()
-            return
-        }
-
-        if (networkWaitElapsedMs >= NETWORK_MAX_WAIT_MS) {
-            Timber.w("Network still not ready after ${NETWORK_MAX_WAIT_MS / 1000}s, starting anyway")
-            networkWaitElapsedMs = 0L
-            initReceivers()
-            startAllServices()
+            startLanServices()
             return
         }
 
         Timber.i("Network not ready yet, retry in ${NETWORK_RETRY_INTERVAL_MS}ms")
         ReceiverStatus.service = ReceiverStatus.Service.WAITING_NETWORK
         val runnable = Runnable {
-            networkWaitElapsedMs += NETWORK_RETRY_INTERVAL_MS
             startWhenNetworkReady()
         }
         networkWaitRunnable = runnable
         mainHandler.postDelayed(runnable, NETWORK_RETRY_INTERVAL_MS)
     }
 
-    private fun startAllServices() {
+    private fun startLanServices() {
         servicesStarted = true
         // 启动 AirPlay 2 接收器
         airPlayReceiver.start()
@@ -566,8 +561,24 @@ class CastReceiverService : Service() {
         upnpHttpServer.start()
         ssdpServer.start()
         googleCastReceiver.start()
+        ReceiverStatus.service = ReceiverStatus.Service.RUNNING
+        updateCastPlus()
 
-        // 启动 Windows 无线显示器（Miracast/WFD）
+        Timber.i("LAN cast services started (AirPlay + DLNA + experimental Google Cast)")
+    }
+
+    /** Wi-Fi Direct 可在没有路由器连接或局域网 IP 时工作。 */
+    private fun startMiracast() {
+        if (stopping) return
+        if (miracastStarted) {
+            // 权限授予后再次启动服务时，仅重试发现，不重建 WFD 会话接收器。
+            runCatching { wifiDirectManager.start() }
+            return
+        }
+        initWfdServer()
+        miracastStarted = true
+        wfdServer.start()
+
         // Set the P2P device name before createGroup so the group SSID/probe
         // responses use the app's display name instead of Android_XXXX.
         // Inject after onGroupCreated: createGroup is asynchronous and can overwrite WFD IE.
@@ -583,11 +594,7 @@ class CastReceiverService : Service() {
                 ReceiverStatus.miracast = ReceiverStatus.Miracast.SETUP_FAILED
             }
         }, 30_000L)
-        wfdServer.start()
-        ReceiverStatus.service = ReceiverStatus.Service.RUNNING
-        updateCastPlus()
-
-        Timber.i("All cast services started (AirPlay + DLNA + Miracast/WFD + experimental Google Cast)")
+        Timber.i("Miracast/WFD started independently of LAN readiness")
         if (BuildConfig.DEBUG) {
             runCatching {
                 Timber.i("EDID check: %s", top.jast.miracastreceiver.miracast.WfdDisplayEdid.toM3Value(this))
@@ -673,7 +680,7 @@ class CastReceiverService : Service() {
             return
         }
         Timber.i("Task removed, tearing down cast sessions")
-        if (initialized) shutdownMiracast()
+        if (miracastStarted) shutdownMiracast()
         super.onTaskRemoved(rootIntent)
         stopSelf()
     }
@@ -689,14 +696,17 @@ class CastReceiverService : Service() {
         networkWaitRunnable?.let { mainHandler.removeCallbacks(it) }
         networkWaitRunnable = null
 
-        // 还没等到网络就被停掉时，下面那些 lateinit 字段根本没初始化，碰了会崩。
-        if (!initialized) return
+        // 即使仍在等待局域网，也必须释放已启动的 WFD/P2P 及系统广播。
+        if (miracastStarted) shutdownMiracast()
 
         try {
             unregisterReceiver(playerStateReceiver)
         } catch (e: Exception) {
             Timber.e(e, "Error unregistering playerStateReceiver")
         }
+
+        // 局域网接收器可能尚未初始化。
+        if (!initialized) return
 
         // 停止 AirPlay 2 接收器
         top.jast.miracastreceiver.ui.PlayerActivity.mirrorSurfaceListener = null
@@ -708,8 +718,6 @@ class CastReceiverService : Service() {
         googleCastReceiver.stop()
         castPlusReceiver.stop()
         castPlayerBridge.stop()
-
-        shutdownMiracast()
     }
 
     /**
@@ -720,6 +728,7 @@ class CastReceiverService : Service() {
      */
     private fun shutdownMiracast() {
         stopping = true
+        miracastStarted = false
         rootAdvertisingActive = false
         runCatching { wfdServer.stop() }
         if (rootAdvertisingAttempted) {

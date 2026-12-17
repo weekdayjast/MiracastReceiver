@@ -12,7 +12,7 @@ import timber.log.Timber
  * 开机自启：电视启动完成后把投屏接收服务拉起来，不打开主界面。
  *
  * 开机时 Wi-Fi / IP / mDNS 往往还没就绪，这里不做等待——服务自己会轮询到
- * 拿得到局域网 IP 再启动各路接收器（见 CastReceiverService.startWhenNetworkReady）。
+ * 拿得到局域网 IP 再启动 AirPlay/DLNA 等接收器；Miracast 使用 Wi-Fi Direct，立即启动。
  */
 class BootReceiver : BroadcastReceiver() {
 

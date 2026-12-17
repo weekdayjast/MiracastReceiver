@@ -61,7 +61,7 @@
   - 画质选择（480p - 1080p）
 
 - **⚡ 开机自动启动**：电视开机后在后台自动拉起接收服务，无需手动打开应用
-  - 等局域网 IP 就绪后再启动 AirPlay/DLNA/Miracast，避免开机瞬间广播绑错地址
+  - Miracast 通过 Wi-Fi Direct 立即启动，无需连接路由器；AirPlay/DLNA 等局域网服务等待 IP 就绪，避免开机瞬间广播绑错地址
   - 可在主界面的「开机自动启动接收服务」开关中关闭
 
 ### 📱 支持的投屏来源
@@ -82,7 +82,9 @@
 
 1. 前往 [Releases](https://github.com/weekdayjast/MiracastReceiver/releases) 下载最新版本 APK
    - **ARM64 (推荐)**：适用于大多数现代 Android TV
-   - **ARM32**：适用于老旧设备
+   - **ARM32**：适用于使用 32 位 ARM 系统的设备；请选择与系统架构匹配的安装包
+
+   > **Android 5.0/5.1 兼容性仍待完善**：默认构建的最低版本配置为 API 21，但当前仍存在安装与运行兼容性问题，暂不保证可用，详见 [Issue #54](https://github.com/weekdayjast/MiracastReceiver/issues/54)。UxPlay 变体最低要求 Android 6.0（API 23），不能安装在 Android 5 上；选择 ARM32 包也不能解决系统版本或签名兼容性问题。
 
 2. 通过以下方式安装到 Android TV：
    - U 盘安装：复制 APK 到 U 盘，插入电视，用文件管理器打开安装
@@ -172,7 +174,7 @@ cd MiracastReceiver
 ### 🔧 技术栈
 
 - **语言**：Kotlin
-- **最低 SDK**：Android 5.0 (API 21)
+- **最低 SDK 配置**：默认构建为 Android 5.0（API 21），Android 5.x 兼容性仍待完善；UxPlay 变体为 Android 6.0（API 23）
 - **目标 SDK**：Android 14 (API 36)
 - **UI 框架**：Android TV Leanback
 - **视频播放**：ExoPlayer (Media3)
@@ -276,7 +278,7 @@ cd MiracastReceiver
   - Quality selection (480p - 1080p)
 
 - **⚡ Auto-start on boot**: The receiver service starts in the background after the TV boots, no need to open the app
-  - Waits for a LAN IP before starting AirPlay/DLNA/Miracast, so advertisements never bind to the wrong address
+  - Miracast starts immediately over Wi-Fi Direct without a router connection; AirPlay/DLNA and other LAN services wait for an IP to avoid advertising the wrong address
   - Can be turned off with the "开机自动启动接收服务" switch on the main screen
 
 ### 📱 Supported Sources
@@ -297,7 +299,9 @@ cd MiracastReceiver
 
 1. Download the latest APK from [Releases](https://github.com/weekdayjast/MiracastReceiver/releases)
    - **ARM64 (Recommended)**: For most modern Android TVs
-   - **ARM32**: For older devices
+   - **ARM32**: For devices running a 32-bit ARM system; choose the APK matching the system architecture
+
+   > **Android 5.0/5.1 compatibility remains incomplete**: The default build declares API 21 as its minimum, but installation and runtime issues remain, so support is not guaranteed. See [Issue #54](https://github.com/weekdayjast/MiracastReceiver/issues/54). The UxPlay variant requires Android 6.0 (API 23) and cannot be installed on Android 5. Choosing ARM32 does not resolve OS-version or signing compatibility issues.
 
 2. Install on Android TV:
    - USB: Copy APK to USB drive, plug into TV, install via file manager
@@ -371,7 +375,7 @@ Output APKs: `app/build/outputs/apk/`
 ### 🔧 Tech Stack
 
 - **Language**: Kotlin
-- **Min SDK**: Android 5.0 (API 21)
+- **Configured min SDK**: Android 5.0 (API 21) for the default build, with Android 5.x compatibility still incomplete; Android 6.0 (API 23) for the UxPlay variant
 - **Target SDK**: Android 14 (API 36)
 - **UI Framework**: Android TV Leanback
 - **Video Player**: ExoPlayer (Media3)

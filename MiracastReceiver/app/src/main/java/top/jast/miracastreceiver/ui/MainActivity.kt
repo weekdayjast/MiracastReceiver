@@ -290,7 +290,8 @@ class MainActivity : AppCompatActivity() {
                     ReceiverStatus.Service.RUNNING -> R.string.status_receiver_running
                     ReceiverStatus.Service.STOPPED -> R.string.status_receiver_stopped
                 })
-                tvMiracastStatus.visibility = if (service == ReceiverStatus.Service.RUNNING) View.VISIBLE else View.GONE
+                tvMiracastStatus.visibility = if (service == ReceiverStatus.Service.RUNNING ||
+                    service == ReceiverStatus.Service.WAITING_NETWORK) View.VISIBLE else View.GONE
                 tvMiracastStatus.setText(when (miracast) {
                     ReceiverStatus.Miracast.CHECKING -> R.string.status_miracast_checking
                     ReceiverStatus.Miracast.ADVERTISING -> R.string.status_miracast_advertising
